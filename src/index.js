@@ -1020,6 +1020,58 @@ app.get('/pedidos/historico/:slug/:session_id', (req, res) => {
     });
 });
 
+
+// ---------------------------------------------------------------------------------------
+// Cancelamento do Pix PENDENTE (tela do QR Code) — NUNCA prende o cliente na tela.
+// Devolve: 'cancelled' (MP confirmou) | 'approved' (já foi pago) | 'nao_confirmado' (MP lento/fora do ar).
+// ---------------------------------------------------------------------------------------
+const MP_TIMEOUT_CANCELAR_MS = 8000;
+
+function logErroMP(contexto, id_pedido, e) {
+    console.error(
+        `❌ [MP] ${contexto} (pedido ${id_pedido}) | http=${e.response?.status || 'sem resposta'} | code=${e.code || '-'} | body=`,
+        e.response?.data ? JSON.stringify(e.response.data) : e.message
+    );
+}
+
+async function cancelarPixPendenteNoMP(pedido, id_pedido) {
+    const tokenMP = pedido.mp_access_token || process.env.MP_ACCESS_TOKEN;
+    const url = `https://api.mercadopago.com/v1/payments/${encodeURIComponent(pedido.mp_payment_id)}`;
+    const opts = { headers: { Authorization: `Bearer ${tokenMP}` }, timeout: MP_TIMEOUT_CANCELAR_MS };
+
+    const consultar = async (contexto) => {
+        try {
+            return (await axios.get(url, opts)).data.status;
+        } catch (e) {
+            logErroMP(contexto, id_pedido, e);
+            return null;
+        }
+    };
+
+    const statusMP = await consultar('consulta do pagamento');
+    if (statusMP === 'approved') return 'approved';
+    if (['cancelled', 'rejected', 'refunded', 'charged_back'].includes(statusMP)) return 'cancelled';
+
+    // pending / in_process / desconhecido (consulta falhou): tenta cancelar a cobrança
+    try {
+        const r = await axios.put(url, { status: 'cancelled' }, opts);
+        if (r.data?.status === 'cancelled') {
+            console.log(`🚫 Cobrança Pix do pedido ${id_pedido} cancelada no Mercado Pago.`);
+            return 'cancelled';
+        }
+    } catch (e) {
+        logErroMP('cancelamento do pagamento', id_pedido, e);
+    }
+
+    // Falhou: confere uma última vez (pode ter sido pago no meio do caminho)
+    const statusFinal = await consultar('reconsulta após falha no cancelamento');
+    if (statusFinal === 'approved') return 'approved';
+    if (['cancelled', 'rejected'].includes(statusFinal)) return 'cancelled';
+    return 'nao_confirmado';
+}
+
+const MENSAGEM_PIX_JA_PAGO = 'Seu pagamento já foi aprovado! Redirecionando para o acompanhamento do pedido.';
+
 // Cancelamento pelo CLIENTE (histórico / tela do QR Code).
 // Regra: só cancela enquanto o atendente NÃO aceitou no Delphi, ou seja, enquanto a notificação
 // do pedido ainda está com status 'A' (o Delphi muda para 'L' ao aceitar/recusar).
@@ -1030,6 +1082,87 @@ app.post('/pedidos/cancelar-cliente', async (req, res) => {
         return res.status(400).json({ error: 'Dados insuficientes para cancelar o pedido.' });
     }
 
+    // ---- 1) Pré-checagem SEM transação/lock (busca por id_pedido + session_id + slug) ----
+    try {
+        const pre = await executeQuery(
+            `SELECT p.id_pedido, p.id_estabelecimento, p.status, p.forma_pagamento, p.vl_total,
+                    p.mp_payment_id, p.mp_status, e.mp_access_token
+               FROM pedido p
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+              WHERE p.id_pedido = ? AND p.session_id = ? AND e.slug = ?
+              LIMIT 1`,
+            [id_pedido, session_id, slug]
+        );
+        if (pre.length === 0) {
+            return res.status(404).json({ error: 'Pedido não encontrado.' });
+        }
+        const ped = pre[0];
+
+        // Idempotência: já cancelado/estornado => OK
+        if (ped.status === 'C' || ['cancelled', 'refunded'].includes(ped.mp_status)) {
+            if (ped.status !== 'C' && ped.status === 'W') {
+                await executeQuery(`UPDATE pedido SET status = 'C' WHERE id_pedido = ? AND status = 'W'`, [id_pedido]);
+            }
+            return res.status(200).json({ ok: true, sucesso: true, ja_cancelado: true });
+        }
+
+        // ---- 2) Pix aguardando pagamento ('W'): cancela sem segurar o cliente ----
+        if (ped.status === 'W') {
+            const resultado = ped.mp_payment_id
+                ? await cancelarPixPendenteNoMP(ped, id_pedido)
+                : 'cancelled'; // sem cobrança no MP: só cancela o pedido
+
+            if (resultado === 'approved') {
+                // Pagou no meio do caminho: o pedido segue o fluxo normal (W -> A) e o front redireciona
+                confirmarPixEGerarNotificacao(String(ped.mp_payment_id))
+                    .catch(e => console.error(`[PIX] Falha ao confirmar pedido ${id_pedido} após tentativa de cancelamento:`, e.message));
+                return res.status(409).json({
+                    codigo: 'PEDIDO_JA_ACEITO',
+                    mensagem: MENSAGEM_PIX_JA_PAGO,
+                    error: MENSAGEM_PIX_JA_PAGO
+                });
+            }
+
+            // Atualização atômica: só cancela se ainda estiver 'W' (o webhook pode ter promovido para 'A')
+            const upd = await executeQuery(
+                `UPDATE pedido SET status = 'C', mp_status = 'cancelled' WHERE id_pedido = ? AND status = 'W'`,
+                [id_pedido]
+            );
+            if (!upd.affectedRows) {
+                const atual = await executeQuery('SELECT status FROM pedido WHERE id_pedido = ?', [id_pedido]);
+                if (atual[0]?.status === 'C') return res.status(200).json({ ok: true, sucesso: true, ja_cancelado: true });
+                return res.status(409).json({
+                    codigo: 'PEDIDO_JA_ACEITO',
+                    mensagem: MENSAGEM_PIX_JA_PAGO,
+                    error: MENSAGEM_PIX_JA_PAGO
+                });
+            }
+
+            if (resultado === 'cancelled') {
+                try {
+                    if (ped.mp_payment_id) await liberarCompensacoes({ mpPaymentId: String(ped.mp_payment_id) });
+                    await cancelarDebitoRepasse(id_pedido);
+                } catch (ledgerErr) {
+                    console.error(`[Ledger] Erro ao reverter repasse (cancelamento Pix pendente, pedido ${id_pedido}):`, ledgerErr.message);
+                }
+            } else {
+                // MP lento/fora do ar: cliente é liberado, e tentamos cancelar a cobrança de novo em segundo plano
+                console.warn(`⚠️ Pedido ${id_pedido} cancelado no banco, mas o MP não confirmou o cancelamento. Nova tentativa em 30s.`);
+                setTimeout(() => {
+                    cancelarPixPendenteNoMP(ped, id_pedido)
+                        .then(r => console.log(`[MP] Retentativa de cancelamento do pedido ${id_pedido}: ${r}`))
+                        .catch(e => logErroMP('retentativa de cancelamento', id_pedido, e));
+                }, 30000);
+            }
+
+            return res.status(200).json({ ok: true, sucesso: true, mp_confirmado: resultado === 'cancelled' });
+        }
+    } catch (preErr) {
+        console.error('Erro na pré-checagem de /pedidos/cancelar-cliente:', preErr);
+        return res.status(500).json({ error: 'Erro ao cancelar o pedido. Tente novamente.' });
+    }
+
+    // ---- 3) Demais casos (pedido já aberto 'A' ou além): fluxo com trava + estorno ----
     let obtida;
     try {
         obtida = await obterConexaoTransacao();
@@ -1069,7 +1202,7 @@ app.post('/pedidos/cancelar-cliente', async (req, res) => {
 
         if (pedido.status === 'C') {
             await queryConn(conn, 'COMMIT');
-            return res.status(200).json({ sucesso: true, ja_cancelado: true });
+            return res.status(200).json({ ok: true, sucesso: true, ja_cancelado: true });
         }
 
         if (pedido.status === 'A') {
@@ -1123,7 +1256,7 @@ app.post('/pedidos/cancelar-cliente', async (req, res) => {
             console.error(`[Ledger] Erro ao reverter repasse (cancelamento do cliente, pedido ${id_pedido}):`, ledgerErr.message);
         }
 
-        return res.status(200).json({ sucesso: true, reembolsado: mpStatusNovo === 'refunded' });
+        return res.status(200).json({ ok: true, sucesso: true, reembolsado: mpStatusNovo === 'refunded' });
     } catch (err) {
         try { await queryConn(conn, 'ROLLBACK'); } catch (e) { /* ignora */ }
         if (err.codigoHttp) {
@@ -2579,8 +2712,8 @@ app.post('/pedidos/publico', async (req, res) => {
                 (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, 
                  forma_pagamento, vl_total, status, dt_pedido, endereco_entrega, 
                  rota, observacao, local_consumo, dinheiro, troco, session_id,
-                 mp_payment_id, mp_status, fone_cliente)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 mp_payment_id, mp_status, fone_cliente, mp_qr_code)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                     null,
                     id_estabelecimento,
@@ -2600,7 +2733,8 @@ app.post('/pedidos/publico', async (req, res) => {
                     session_id,
                     mp_payment_id,
                     mp_payment_id ? 'pending' : null,
-                    p.fone_cliente ? String(p.fone_cliente).slice(0, 25) : null
+                    p.fone_cliente ? String(p.fone_cliente).slice(0, 25) : null,
+                    (mp_payment_id && p.mp_qr_code) ? String(p.mp_qr_code) : null // copia-e-cola do Pix
                 ],
                 (err, res) => err ? reject(err) : resolve(res)
             );
@@ -3436,11 +3570,12 @@ async function estornarPixDoPedido(pedido, id_pedido) {
 
     const tokenMP = pedido.mp_access_token || process.env.MP_ACCESS_TOKEN;
     const headersMP = { 'Authorization': `Bearer ${tokenMP}` };
+    const TIMEOUT_MP = 15000; // nunca deixa a requisição (e a transação do banco) pendurada
 
     try {
         const consulta = await axios.get(
             `https://api.mercadopago.com/v1/payments/${pedido.mp_payment_id}`,
-            { headers: headersMP }
+            { headers: headersMP, timeout: TIMEOUT_MP }
         );
         const statusMP = consulta.data.status;
 
@@ -3448,7 +3583,7 @@ async function estornarPixDoPedido(pedido, id_pedido) {
             await axios.post(
                 `https://api.mercadopago.com/v1/payments/${pedido.mp_payment_id}/refunds`,
                 {},
-                { headers: { ...headersMP, 'X-Idempotency-Key': `refund-pedido-${id_pedido}` } }
+                { headers: { ...headersMP, 'X-Idempotency-Key': `refund-pedido-${id_pedido}` }, timeout: TIMEOUT_MP }
             );
             console.log(`✅ Pix do pedido ${id_pedido} estornado com sucesso usando a conta da loja!`);
             return 'refunded';
@@ -3458,7 +3593,7 @@ async function estornarPixDoPedido(pedido, id_pedido) {
             await axios.put(
                 `https://api.mercadopago.com/v1/payments/${pedido.mp_payment_id}`,
                 { status: 'cancelled' },
-                { headers: headersMP }
+                { headers: headersMP, timeout: TIMEOUT_MP }
             );
             console.log(`🚫 Cobrança Pix do pedido ${id_pedido} cancelada no Mercado Pago.`);
             return 'cancelled';
@@ -3467,7 +3602,7 @@ async function estornarPixDoPedido(pedido, id_pedido) {
         console.log(`ℹ️ Pedido ${id_pedido}: pagamento MP está '${statusMP}', nada a estornar.`);
         return (statusMP === 'refunded' || statusMP === 'cancelled') ? statusMP : null;
     } catch (mpErr) {
-        console.error(`❌ Erro na API do Mercado Pago (pedido ${id_pedido}):`, mpErr.response?.data || mpErr.message);
+        console.error(`❌ Erro na API do Mercado Pago (pedido ${id_pedido}) status=${mpErr.response?.status || 'sem resposta'} code=${mpErr.code || '-'}:`, mpErr.response?.data || mpErr.message);
         const erro = new Error('Não foi possível estornar o Pix no Mercado Pago. O pedido NÃO foi cancelado. Tente novamente.');
         erro.codigoHttp = 502;
         throw erro;
