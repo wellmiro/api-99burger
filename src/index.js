@@ -4146,6 +4146,10 @@ async function recalcularEstoqueProduto(id_produto, id_estabelecimento) {
 // =====================================================================
 
 const FATOR_ROTA = 1.0; // distância em linha reta x ruas reais. Ex: 1.25 para compensar curvas
+const FATOR_CURVA_FALLBACK = 1.35;   // usado quando o OSRM falha: Haversine x 1.35 (estradas/ruas)
+const TAXA_BASE_FORA_ZONA = 5.0;     // taxa de saída fora das zonas (mesmo valor da zona local)
+const OSRM_URL = "https://router.project-osrm.org/route/v1/driving";
+const OSRM_TIMEOUT_MS = 3000;
 
 function haversineMetros(lat1, lng1, lat2, lng2) {
     const R = 6371000;
@@ -4155,6 +4159,23 @@ function haversineMetros(lat1, lng1, lat2, lng2) {
     const a = Math.sin(dLat / 2) ** 2 +
               Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
     return R * 2 * Math.asin(Math.sqrt(a));
+}
+
+// Distância real por rua (OSRM). Se falhar/demorar mais de 3s, usa Haversine x 1.35.
+async function distanciaRotaKm(latA, lngA, latB, lngB) {
+    const retaKm = haversineMetros(latA, lngA, latB, lngB) / 1000;
+    try {
+        const url = `${OSRM_URL}/${lngA},${latA};${lngB},${latB}?overview=false`;
+        const r = await axios.get(url, { timeout: OSRM_TIMEOUT_MS });
+        const metros = r.data && r.data.routes && r.data.routes[0] ? Number(r.data.routes[0].distance) : NaN;
+        if (r.data && r.data.code === "Ok" && Number.isFinite(metros) && metros > 0) {
+            // rota por rua nunca é menor que a linha reta
+            return { km: Math.max(metros / 1000, retaKm), fonte: "osrm" };
+        }
+    } catch (e) {
+        console.warn("OSRM indisponível, usando fallback Haversine x " + FATOR_CURVA_FALLBACK + ":", e.message);
+    }
+    return { km: retaKm * FATOR_CURVA_FALLBACK, fonte: "haversine_x" + FATOR_CURVA_FALLBACK };
 }
 
 const num = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
@@ -4180,7 +4201,7 @@ function validarZona(b) {
 }
 
 // Regra única de cálculo (usada pelo cardápio)
-function calcularFrete(m, zonas, estab, lat, lng) {
+async function calcularFrete(m, zonas, estab, lat, lng) {
     const distKm = (haversineMetros(Number(estab.latitude), Number(estab.longitude), lat, lng) / 1000) * FATOR_ROTA;
 
     const porKm = (v) => round2(distKm * Number(v || 0));
@@ -4190,8 +4211,18 @@ function calcularFrete(m, zonas, estab, lat, lng) {
             .filter(z => haversineMetros(Number(z.latitude), Number(z.longitude), lat, lng) <= z.raio_metros)
             .sort((a, b) => a.raio_metros - b.raio_metros || a.valor - b.valor)[0];
         if (hit) return { valor: round2(Number(hit.valor)), origem: "zona", zona: hit.nome_zona || `Zona #${hit.id_zona}`, distancia_km: round2(distKm) };
-        const v = m.fallback_modo === "KM" ? porKm(m.fallback_valor) : round2(Number(m.fallback_valor || 0));
-        return { valor: v, origem: m.fallback_modo === "KM" ? "fallback_km" : "fallback_fixo", zona: null, distancia_km: round2(distKm) };
+        if (m.fallback_modo === "KM") {
+            // Fora das zonas: taxa base + (distância real por rua x valor/km)
+            const precoKm = num(m.fallback_valor) > 0 ? Number(m.fallback_valor) : Number(estab.preco_km || 0);
+            const rota = await distanciaRotaKm(Number(estab.latitude), Number(estab.longitude), lat, lng);
+            const v = round2(TAXA_BASE_FORA_ZONA + rota.km * precoKm);
+            return {
+                valor: v, origem: "fallback_km", zona: null,
+                distancia_km: round2(rota.km), distancia_fonte: rota.fonte,
+                taxa_base: TAXA_BASE_FORA_ZONA, valor_km: precoKm
+            };
+        }
+        return { valor: round2(Number(m.fallback_valor || 0)), origem: "fallback_fixo", zona: null, distancia_km: round2(distKm) };
     }
     if (m.modo_cobranca === "FIXO")
         return { valor: round2(Number(m.valor_fixo || 0)), origem: "fixo", zona: null, distancia_km: round2(distKm) };
@@ -4334,15 +4365,17 @@ app.get("/cardapio_digital/:slug/frete", async function (req, res) {
 
         if (!motoboyConfigurado) {
             // compatibilidade: regra antiga do estabelecimento (taxa_base + preco_km)
-            const km = (haversineMetros(Number(estab.latitude), Number(estab.longitude), lat, lng) / 1000) * FATOR_ROTA;
-            const v = round2(Number(estab.taxa_base || 0) + km * Number(estab.preco_km || 0));
-            return res.status(200).json({ valor: v, origem: "estabelecimento", zona: null, distancia_km: round2(km) });
+            if (estab.latitude === null || estab.longitude === null)
+                return res.status(422).json({ error: "Estabelecimento sem coordenadas cadastradas." });
+            const rota = await distanciaRotaKm(Number(estab.latitude), Number(estab.longitude), lat, lng);
+            const v = round2(Number(estab.taxa_base || 0) + rota.km * Number(estab.preco_km || 0));
+            return res.status(200).json({ valor: v, origem: "estabelecimento", zona: null, distancia_km: round2(rota.km), distancia_fonte: rota.fonte });
         }
 
         const zonas = m.usa_zonas
             ? await executeQuery("SELECT * FROM motorista_rota_zona WHERE id_motorista = ? AND ativo = 1", [m.id_motorista])
             : [];
-        return res.status(200).json(calcularFrete(m, zonas, estab, lat, lng));
+        return res.status(200).json(await calcularFrete(m, zonas, estab, lat, lng));
     } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
