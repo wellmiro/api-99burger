@@ -3330,14 +3330,14 @@ function executeQuery(sql, params = []) {
 // CONFIRMADO; se o Pix for cancelado/expirar/for estornado, a reserva é LIBERADA (volta ao débito).
 //
 // Variáveis de ambiente (todas opcionais):
-//   COMISSAO_LIMITE_FAIXA=100          pedidos até esse valor pagam 1%, acima pagam 2%
+//   COMISSAO_LIMITE_FAIXA=10           pedidos até esse valor pagam 1%, acima pagam 2%
 //   SPLIT_INCLUI_TAXA_MOTOBOY=true     inclui a taxa de entrega no application_fee
 //   APPLICATION_FEE_TETO_PERCENTUAL=50 teto (% do Pix) para o ABATIMENTO de dívida antiga
 //   PIX_EXPIRA_MINUTOS=60              validade do QR Code (0 = padrão do Mercado Pago)
 // ===================================================================================
 const crypto = require('crypto');
 
-const LIMITE_FAIXA_COMISSAO = Number(process.env.COMISSAO_LIMITE_FAIXA || 100);
+const LIMITE_FAIXA_COMISSAO = Number(process.env.COMISSAO_LIMITE_FAIXA || 10);
 const SPLIT_INCLUI_TAXA_MOTOBOY = String(process.env.SPLIT_INCLUI_TAXA_MOTOBOY || 'true').toLowerCase() !== 'false';
 const TETO_ABATIMENTO_PERCENTUAL = Number(process.env.APPLICATION_FEE_TETO_PERCENTUAL || 50);
 const PIX_EXPIRA_MINUTOS = Number(process.env.PIX_EXPIRA_MINUTOS || 60);
