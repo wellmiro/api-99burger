@@ -1822,7 +1822,7 @@ app.delete("/pedidos/:id_pedido/pagamentos/:id_divisao", token.ValidateJWT, asyn
 });
 
 // Rota exclusiva para o Dashboard React buscar os dados e horários da loja logada
-app.get("/dashboard/estabelecimento", token.ValidateJWT, function (request, response) {
+app.get("/dashboard/estabelecimento", token.ValidateJWT, async function (request, response) {
     const id_estabelecimento = request.id_estabelecimento;
 
     const ssql = `
@@ -1832,11 +1832,93 @@ app.get("/dashboard/estabelecimento", token.ValidateJWT, function (request, resp
         WHERE id_estabelecimento = ?
     `;
 
-    db.query(ssql, [id_estabelecimento], function (err, result) {
-        if (err) return response.status(500).json({ error: err.message });
+    try {
+        const result = await executeQuery(ssql, [id_estabelecimento]);
         if (result.length === 0) return response.status(404).json({ error: "Estabelecimento não encontrado" });
-        return response.status(200).json(result[0]);
-    });
+        const dados = result[0];
+        // 7 dias ordenados de 0 (Domingo) a 6 (Sábado); dias sem registro vêm preenchidos com o horário fixo
+        dados.horarios_semana = await carregarHorariosSemana(id_estabelecimento, dados.horario_abertura, dados.horario_fechamento);
+        return response.status(200).json(dados);
+    } catch (err) {
+        return response.status(500).json({ error: err.message });
+    }
+});
+
+// Salva os horários da semana da loja logada.
+// Body: { horarios: [{ dia_semana, horario_abertura, horario_fechamento, fechado }] }
+// Requer UNIQUE KEY (id_estabelecimento, dia_semana) em estabelecimento_horario para o ON DUPLICATE KEY UPDATE.
+app.put("/dashboard/estabelecimento/horarios", token.ValidateJWT, async function (request, response) {
+    try {
+        const id_estabelecimento = request.id_estabelecimento;
+        if (!id_estabelecimento) return response.status(400).json({ error: "Estabelecimento não identificado no token." });
+
+        const lista = request.body && request.body.horarios;
+        if (!Array.isArray(lista) || lista.length === 0) {
+            return response.status(400).json({ error: "Informe a lista 'horarios' com ao menos um dia." });
+        }
+
+        const porDia = new Map();
+        for (const h of lista) {
+            const dia = Number(h && h.dia_semana);
+            if (!Number.isInteger(dia) || dia < 0 || dia > 6) {
+                return response.status(400).json({ error: "dia_semana inválido (use 0=Domingo até 6=Sábado)." });
+            }
+            const fechado = ehFechado(h.fechado);
+            let abre = horaParaSegundos(h.horario_abertura) !== null ? normalizarHora(h.horario_abertura) : null;
+            let fecha = horaParaSegundos(h.horario_fechamento) !== null ? normalizarHora(h.horario_fechamento) : null;
+            if (!fechado && (!abre || !fecha)) {
+                return response.status(400).json({ error: `Horário inválido para o dia ${dia} (use HH:MM).` });
+            }
+            if (fechado) { abre = abre || '00:00:00'; fecha = fecha || '00:00:00'; }
+            porDia.set(dia, [id_estabelecimento, dia, abre, fecha, fechado ? 1 : 0]);
+        }
+
+        const linhas = [...porDia.values()];
+        const placeholders = linhas.map(() => '(?, ?, ?, ?, ?)').join(', ');
+        await executeQuery(
+            `INSERT INTO estabelecimento_horario (id_estabelecimento, dia_semana, horario_abertura, horario_fechamento, fechado)
+             VALUES ${placeholders}
+             ON DUPLICATE KEY UPDATE horario_abertura = VALUES(horario_abertura),
+                                     horario_fechamento = VALUES(horario_fechamento),
+                                     fechado = VALUES(fechado)`,
+            linhas.flat()
+        );
+
+        // Compatibilidade com o Delphi: estabelecimento.horario_abertura/fechamento recebem o horário do dia atual
+        // (se hoje estiver fechado, o do próximo dia aberto; se a semana toda estiver fechada, não altera).
+        const estab = (await executeQuery(
+            "SELECT horario_abertura, horario_fechamento, fuso_horario_cidade FROM estabelecimento WHERE id_estabelecimento = ?",
+            [id_estabelecimento]
+        ))[0];
+
+        const semana = await carregarHorariosSemana(
+            id_estabelecimento,
+            estab ? estab.horario_abertura : null,
+            estab ? estab.horario_fechamento : null
+        );
+
+        if (estab) {
+            const agora = agoraNoFuso(estab.fuso_horario_cidade);
+            const hoje = semana[agora.diaSemana];
+            let ref = null;
+            if (!hoje.fechado) ref = { abertura: hoje.horario_abertura, fechamento: hoje.horario_fechamento };
+            else {
+                const t = avaliarHorarioAgora(semana, agora).turno;
+                if (t) ref = { abertura: t.abertura, fechamento: t.fechamento };
+            }
+            if (ref) {
+                await executeQuery(
+                    "UPDATE estabelecimento SET horario_abertura = ?, horario_fechamento = ? WHERE id_estabelecimento = ?",
+                    [ref.abertura, ref.fechamento, id_estabelecimento]
+                );
+            }
+        }
+
+        return response.status(200).json({ message: "Horários atualizados com sucesso.", horarios_semana: semana });
+    } catch (err) {
+        console.error('[Horarios] Erro ao salvar horários:', err);
+        return response.status(500).json({ error: err.message });
+    }
 });
 
   // Rota para buscar a forma de pagamento de um pedido
@@ -3111,55 +3193,159 @@ app.delete('/insumos/:id_insumo', token.ValidateJWT, (req, res) => {
   });
 });
 
+// ===================================================================================
+// HORÁRIOS POR DIA DA SEMANA (tabela estabelecimento_horario; dia_semana: 0=Domingo ... 6=Sábado)
+// Cada dia tem um turno (horario_abertura -> horario_fechamento) ou fechado = 1.
+// Se fechamento <= abertura o turno cruza a meia-noite (ex.: 18:30 -> 00:00 ou 18:30 -> 01:00)
+// e continua valendo na madrugada do dia seguinte.
+// Dias sem registro na tabela usam o horário fixo de estabelecimento (fallback).
+// ===================================================================================
+function horaParaSegundos(t) {
+    const n = normalizarHora(t);
+    if (!n) return null;
+    const [h, m, sg] = n.split(':').map(Number);
+    if (h > 23 || m > 59 || sg > 59) return null;
+    return h * 3600 + m * 60 + sg;
+}
+
+function ehFechado(v) {
+    if (Buffer.isBuffer(v)) return v.length > 0 && v[0] === 1;
+    if (typeof v === 'string' && v.trim().toLowerCase() === 'true') return true;
+    return v === true || Number(v) === 1;
+}
+
+// Devolve sempre 7 posições (índice = dia_semana): { dia_semana, horario_abertura, horario_fechamento, fechado }
+async function carregarHorariosSemana(idEstabelecimento, horarioAberturaFixo, horarioFechamentoFixo) {
+    let linhas = [];
+    try {
+        linhas = await executeQuery(
+            `SELECT dia_semana, horario_abertura, horario_fechamento, fechado
+               FROM estabelecimento_horario
+              WHERE id_estabelecimento = ?
+              ORDER BY dia_semana`,
+            [idEstabelecimento]
+        );
+    } catch (e) {
+        console.warn(`[Horarios] estab ${idEstabelecimento}: falha ao ler estabelecimento_horario, usando horário fixo (${e.message})`);
+        linhas = [];
+    }
+
+    const porDia = new Map();
+    for (const l of linhas) {
+        const d = Number(l.dia_semana);
+        if (Number.isInteger(d) && d >= 0 && d <= 6) porDia.set(d, l);
+    }
+
+    const semana = [];
+    for (let d = 0; d < 7; d++) {
+        const l = porDia.get(d) || { horario_abertura: horarioAberturaFixo, horario_fechamento: horarioFechamentoFixo, fechado: 0 };
+        const abre = normalizarHora(l.horario_abertura);
+        const fecha = normalizarHora(l.horario_fechamento);
+        semana.push({
+            dia_semana: d,
+            horario_abertura: abre,
+            horario_fechamento: fecha,
+            fechado: (ehFechado(l.fechado) || !abre || !fecha) ? 1 : 0
+        });
+    }
+    return semana;
+}
+
+function dadosTurno(dia) {
+    if (!dia || dia.fechado) return null;
+    const abre = horaParaSegundos(dia.horario_abertura);
+    const fecha = horaParaSegundos(dia.horario_fechamento);
+    if (abre === null || fecha === null) return null;
+    return { abre, fecha, cruza: fecha <= abre };
+}
+
+// agora = { diaSemana, hora } (resultado de agoraNoFuso). O horário de fechamento é exclusivo.
+// Retorna { aberto, turno } onde turno = turno atual (se aberto) ou o próximo turno de um dia NÃO fechado
+// ({ dia_semana, dias_ate_abrir (0=hoje, 1=amanhã...), abertura, fechamento }); turno = null se a semana toda está fechada.
+function avaliarHorarioAgora(semana, agora) {
+    const hoje = agora.diaSemana;
+    const ontem = (hoje + 6) % 7;
+    const seg = horaParaSegundos(agora.hora);
+    const montar = (d, dias) => ({
+        dia_semana: d,
+        dias_ate_abrir: dias,
+        abertura: semana[d].horario_abertura,
+        fechamento: semana[d].horario_fechamento
+    });
+
+    // 1) Virada de madrugada: turno de ontem que cruza a meia-noite e ainda não fechou
+    const tOntem = dadosTurno(semana[ontem]);
+    if (tOntem && tOntem.cruza && seg < tOntem.fecha) {
+        return { aberto: true, turno: montar(ontem, 0) };
+    }
+
+    // 2) Turno de hoje
+    const tHoje = dadosTurno(semana[hoje]);
+    if (tHoje) {
+        if (seg >= tHoje.abre && (tHoje.cruza || seg < tHoje.fecha)) return { aberto: true, turno: montar(hoje, 0) };
+        if (seg < tHoje.abre) return { aberto: false, turno: montar(hoje, 0) };
+    }
+
+    // 3) Próximo dia aberto (pula dias com fechado = 1)
+    for (let i = 1; i <= 7; i++) {
+        const d = (hoje + i) % 7;
+        if (dadosTurno(semana[d])) return { aberto: false, turno: montar(d, i) };
+    }
+    return { aberto: false, turno: null };
+}
+
 app.get("/cardapio_digital/:id", function (request, response) {
     const slug = request.params.id;
     
     let sqlEstab = "SELECT id_estabelecimento, horario_abertura, horario_fechamento, fuso_horario_cidade, latitude, longitude, taxa_base, preco_km FROM estabelecimento WHERE slug = ?";
     
-    db.query(sqlEstab, [slug], function (err, estab) {
+    db.query(sqlEstab, [slug], async function (err, estab) {
         if (err || estab.length === 0) return response.status(404).json({ error: "Estabelecimento não encontrado" });
         
-        const { id_estabelecimento, horario_abertura, horario_fechamento, fuso_horario_cidade, latitude, longitude, taxa_base, preco_km } = estab[0];
+        try {
+            const { id_estabelecimento, horario_abertura, horario_fechamento, fuso_horario_cidade, latitude, longitude, taxa_base, preco_km } = estab[0];
 
-        const dataAgora = new Date();
-        const utcMilisegundos = dataAgora.getTime() + (dataAgora.getTimezoneOffset() * 60000);
-        const dataHoraLocal = new Date(utcMilisegundos + (3600000 * fuso_horario_cidade));
-        const horaAtualFormatada = dataHoraLocal.toTimeString().split(' ')[0];
+            // Horários da semana (estabelecimento_horario, com fallback no horário fixo) no fuso da loja
+            const horariosSemana = await carregarHorariosSemana(id_estabelecimento, horario_abertura, horario_fechamento);
+            const agora = agoraNoFuso(fuso_horario_cidade);
+            const avaliacao = avaliarHorarioAgora(horariosSemana, agora);
+            const turno = avaliacao.turno;
 
-        // ✅ Corrigido: suporta turnos que cruzam a meia-noite (ex: 12:00 às 03:30)
-        let estabelecimentoAberto;
-        if (horario_abertura <= horario_fechamento) {
-            estabelecimentoAberto = horaAtualFormatada >= horario_abertura && horaAtualFormatada <= horario_fechamento;
-        } else {
-            estabelecimentoAberto = horaAtualFormatada >= horario_abertura || horaAtualFormatada <= horario_fechamento;
-        }
+            let ssql = `
+                SELECT p.*, c.descricao AS categoria 
+                FROM produto p
+                INNER JOIN produto_categoria c ON c.id_categoria = p.id_categoria
+                WHERE p.id_estabelecimento = ? AND (c.ativo IS NULL OR c.ativo != 'N')
+                GROUP BY p.id_produto ORDER BY c.ordem, p.nome
+            `;
 
-        let ssql = `
-            SELECT p.*, c.descricao AS categoria 
-            FROM produto p
-            INNER JOIN produto_categoria c ON c.id_categoria = p.id_categoria
-            WHERE p.id_estabelecimento = ? AND (c.ativo IS NULL OR c.ativo != 'N')
-            GROUP BY p.id_produto ORDER BY c.ordem, p.nome
-        `;
-
-        db.query(ssql, [id_estabelecimento], function (err, result) {
-            if (err) return response.status(500).json({ error: err.message });
-            
-            const produtos = result.map(p => ({ ...p, preco: parseFloat(p.preco) }));
-            
-            return response.status(200).json({
-                esta_aberto: estabelecimentoAberto,
-                latitude: latitude !== null ? parseFloat(latitude) : null,
-                longitude: longitude !== null ? parseFloat(longitude) : null,
-                taxa_base: taxa_base !== null ? parseFloat(taxa_base) : null,
-                preco_km: preco_km !== null ? parseFloat(preco_km) : null,
-                configuracoes: { 
-                    abertura: horario_abertura, 
-                    fechamento: horario_fechamento 
-                },
-                lista_produtos: produtos
+            db.query(ssql, [id_estabelecimento], function (err, result) {
+                if (err) return response.status(500).json({ error: err.message });
+                
+                const produtos = result.map(p => ({ ...p, preco: parseFloat(p.preco) }));
+                
+                return response.status(200).json({
+                    esta_aberto: avaliacao.aberto,
+                    latitude: latitude !== null ? parseFloat(latitude) : null,
+                    longitude: longitude !== null ? parseFloat(longitude) : null,
+                    taxa_base: taxa_base !== null ? parseFloat(taxa_base) : null,
+                    preco_km: preco_km !== null ? parseFloat(preco_km) : null,
+                    // Turno atual (se aberto) ou próximo turno aberto (se fechado), pulando dias com fechado = 1
+                    configuracoes: {
+                        abertura: turno ? turno.abertura : null,
+                        fechamento: turno ? turno.fechamento : null,
+                        dia_semana: turno ? turno.dia_semana : null,
+                        dias_ate_abrir: turno ? turno.dias_ate_abrir : null
+                    },
+                    dia_semana_atual: agora.diaSemana,
+                    horarios_semana: horariosSemana,
+                    lista_produtos: produtos
+                });
             });
-        });
+        } catch (e) {
+            console.error('[CardapioDigital] Erro ao montar horários:', e);
+            return response.status(500).json({ error: e.message });
+        }
     });
 });
 
@@ -4759,7 +4945,7 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 // REPASSE AUTOMÁTICO AO MOTOBOY (vl_entrega menos desconto padrão de 2%, Pix via Mercado Pago Payouts)
 //
 // A cada 5 min a rotina olha cada estabelecimento ativo com mp_access_token da própria loja.
-// Só repassa DEPOIS do horario_fechamento (no fuso da loja) e antes da próxima abertura.
+// Só repassa DEPOIS do fechamento do turno (tabela estabelecimento_horario, no fuso da loja) e antes da próxima abertura.
 // Pedidos elegíveis: status 'F', vl_entrega > 0, id_repasse_motoboy IS NULL, dt_pedido >= data de corte.
 // Agrupa por id_motorista, grava motoboy_repasse 'PROCESSANDO' + marca os pedidos numa transação
 // ANTES de chamar a API externa (impede pagamento duplicado).
@@ -4824,6 +5010,7 @@ function agoraNoFuso(fuso) {
     return {
         data: formatarDataUTC(d),
         ontem: formatarDataUTC(ontem),
+        diaSemana: d.getUTCDay(),
         hora: `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
     };
 }
@@ -4835,14 +5022,14 @@ function normalizarHora(t) {
     return `${pad2(m[1])}:${m[2]}:${m[3] || '00'}`;
 }
 
-// true se "agora" está depois do fechamento e antes da próxima abertura.
-// Turno que cruza a meia-noite (ex.: abre 12:00, fecha 03:50): janela = [03:50, 12:00).
-function dentroDaJanelaDeRepasse(horaAtual, abertura, fechamento) {
-    const fecha = normalizarHora(fechamento);
-    if (!fecha) return false;
-    const abre = normalizarHora(abertura);
-    if (abre && abre > fecha) return horaAtual >= fecha && horaAtual < abre;
-    return horaAtual >= fecha;
+// true se a loja está FECHADA agora (depois do fechamento e antes da próxima abertura), considerando a
+// tabela estabelecimento_horario (um turno por dia da semana) e turnos que cruzam a meia-noite.
+//   sáb 18:30-01:00 -> às 00:10 de domingo o turno de sábado ainda está aberto (NÃO é janela);
+//   dom 18:30-00:00 -> às 00:10 de segunda o turno de domingo já fechou (É janela).
+// Sem nenhum turno configurado na semana, não há janela (mesmo comportamento anterior de horário nulo).
+function dentroDaJanelaDeRepasse(agora, horariosSemana) {
+    if (!horariosSemana.some(d => dadosTurno(d))) return false;
+    return !avaliarHorarioAgora(horariosSemana, agora).aberto;
 }
 
 function cpfValido(s) {
@@ -5374,10 +5561,13 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
 
             // 2) Está na janela pós-fechamento?
             const agora = agoraNoFuso(loja.fuso_horario_cidade);
-            const naJanela = dentroDaJanelaDeRepasse(agora.hora, loja.horario_abertura, loja.horario_fechamento);
+            const horariosSemana = await carregarHorariosSemana(loja.id_estabelecimento, loja.horario_abertura, loja.horario_fechamento);
+            const naJanela = dentroDaJanelaDeRepasse(agora, horariosSemana);
             if (!forcar && !naJanela) {
                 rLoja.pulado = 'fora_da_janela_pos_fechamento';
-                console.log(`${tag}: fora da janela (agora ${agora.hora} no fuso da loja; abre ${loja.horario_abertura}, fecha ${loja.horario_fechamento}).`);
+                const hojeH = horariosSemana[agora.diaSemana];
+                const hojeTxt = hojeH.fechado ? 'fechado' : `${hojeH.horario_abertura}-${hojeH.horario_fechamento}`;
+                console.log(`${tag}: fora da janela (agora ${agora.hora} no fuso da loja, dia ${agora.diaSemana}; hoje ${hojeTxt}).`);
                 resultado.push(rLoja);
                 continue;
             }
