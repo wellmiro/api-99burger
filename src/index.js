@@ -2675,6 +2675,26 @@ app.post('/pedidos/publico', async (req, res) => {
         return res.status(400).json({ error: 'Nome do cliente é obrigatório' });
     }
 
+    // 🛑 Totais precisam fechar (vl_total = soma dos itens + frete)
+    const somaItens = round2(p.itens.reduce((acc, i) => acc + Number(i.vl_total || 0), 0));
+    if (Math.abs(somaItens - round2(Number(p.vl_subtotal || 0))) > 0.01 ||
+        Math.abs(round2(Number(p.vl_subtotal || 0) + Number(p.vl_entrega || 0)) - round2(Number(p.vl_total))) > 0.01) {
+        return res.status(400).json({ error: 'Pedido inválido: os valores não conferem. Atualize a página e tente de novo.' });
+    }
+
+    // 🛑 Antifraude da entrega: frete recalculado no servidor + cidade digitada x local do pino
+    if (pedidoEhEntrega(p)) {
+        try {
+            const v = await validarEntregaPublica(p.slug, p);
+            p.vl_entrega = v.frete;   // valor do servidor manda
+            p.rota = v.rota;          // link do pino validado vai para a comanda
+        } catch (e) {
+            return res.status(e.status || 500).json({ error: e.message });
+        }
+    } else {
+        p.vl_entrega = 0;
+    }
+
     const chave = p.idempotency_key ? `${p.slug}:${p.idempotency_key}` : null;
 
     // Já existe (ou está sendo criado) um pedido com essa chave? Devolve o mesmo.
@@ -3711,6 +3731,17 @@ app.post("/pix/gerar", async (req, res) => {
     try {
         const { id_pedido, slug, id_estabelecimento, transaction_amount, description, payer, vl_entrega } = req.body;
 
+        // 🛑 Antifraude da entrega ANTES de gerar a cobrança (senão o cliente pagaria um Pix com frete errado)
+        if (req.body.local_consumo !== undefined && slug && pedidoEhEntrega(req.body)) {
+            try {
+                await validarEntregaPublica(slug, req.body);
+            } catch (e) {
+                return res.status(e.status || 500).json({ error: e.message });
+            }
+        } else if (slug && req.body.local_consumo === undefined) {
+            return res.status(400).json({ error: "Requisição de Pix inválida." });
+        }
+
         // 1. Busca dinamicamente o token da loja no banco pelo slug ou id
         let tokenMP = null;
         let idEstabLoja = null;
@@ -4246,6 +4277,7 @@ async function recalcularEstoqueProduto(id_produto, id_estabelecimento) {
 const FATOR_ROTA = 1.0; // distância em linha reta x ruas reais. Ex: 1.25 para compensar curvas
 const FATOR_CURVA_FALLBACK = 1.35;   // usado quando o OSRM falha: Haversine x 1.35 (estradas/ruas)
 const TAXA_BASE_FORA_ZONA = 5.0;     // taxa de saída fora das zonas (mesmo valor da zona local)
+const FRETE_KM_ARREDONDAR_PARA = 1;  // frete por km é arredondado para o real mais próximo (R$ 12,07 -> R$ 12,00)
 const OSRM_URL = "https://router.project-osrm.org/route/v1/driving";
 const OSRM_TIMEOUT_MS = 3000;
 
@@ -4313,7 +4345,7 @@ async function calcularFrete(m, zonas, estab, lat, lng) {
             // Fora das zonas: taxa base + (distância real por rua x valor/km)
             const precoKm = num(m.fallback_valor) > 0 ? Number(m.fallback_valor) : Number(estab.preco_km || 0);
             const rota = await distanciaRotaKm(Number(estab.latitude), Number(estab.longitude), lat, lng);
-            const v = round2(TAXA_BASE_FORA_ZONA + rota.km * precoKm);
+            const v = round2(Math.round((TAXA_BASE_FORA_ZONA + rota.km * precoKm) / FRETE_KM_ARREDONDAR_PARA) * FRETE_KM_ARREDONDAR_PARA);
             return {
                 valor: v, origem: "fallback_km", zona: null,
                 distancia_km: round2(rota.km), distancia_fonte: rota.fonte,
@@ -4438,44 +4470,129 @@ app.delete("/motoboy/zonas/:id", token.ValidateJWT, async function (req, res) {
     } catch (e) { return res.status(500).json({ error: e.message }); }
 });
 
+// ---------- Frete: núcleo reutilizável (rota pública + validação do pedido) ----------
+async function calcularFretePorSlug(slug, lat, lng) {
+    const erro = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180)
+        throw erro(400, "lat e lng obrigatórios.");
+
+    const est = await executeQuery(
+        "SELECT id_estabelecimento, latitude, longitude, taxa_base, preco_km FROM estabelecimento WHERE slug = ?",
+        [slug]
+    );
+    if (est.length === 0) throw erro(404, "Estabelecimento não encontrado.");
+    const estab = est[0];
+
+    // motoboy ativo: online primeiro; senão o mais recente
+    const mots = await executeQuery(
+        `SELECT * FROM motorista WHERE id_estabelecimento = ?
+         ORDER BY (status_trabalho = 'online') DESC, id_motorista DESC LIMIT 1`,
+        [estab.id_estabelecimento]
+    );
+    const m = mots[0];
+    const motoboyConfigurado = m && (m.usa_zonas || (m.modo_cobranca === "KM" ? num(m.valor_km) > 0 : num(m.valor_fixo) >= 0 && m.valor_fixo !== null));
+
+    if (!motoboyConfigurado) {
+        // compatibilidade: regra antiga do estabelecimento (taxa_base + preco_km)
+        if (estab.latitude === null || estab.longitude === null)
+            throw erro(422, "Estabelecimento sem coordenadas cadastradas.");
+        const rota = await distanciaRotaKm(Number(estab.latitude), Number(estab.longitude), lat, lng);
+        const v = round2(Number(estab.taxa_base || 0) + rota.km * Number(estab.preco_km || 0));
+        return { valor: v, origem: "estabelecimento", zona: null, distancia_km: round2(rota.km), distancia_fonte: rota.fonte };
+    }
+
+    const zonas = m.usa_zonas
+        ? await executeQuery("SELECT * FROM motorista_rota_zona WHERE id_motorista = ? AND ativo = 1", [m.id_motorista])
+        : [];
+    return await calcularFrete(m, zonas, estab, lat, lng);
+}
+
 // ---------- PÚBLICO: frete para o cardápio digital ----------
 // GET /cardapio_digital/:slug/frete?lat=-23.81&lng=-47.72
 app.get("/cardapio_digital/:slug/frete", async function (req, res) {
     try {
         const lat = parseFloat(req.query.lat), lng = parseFloat(req.query.lng);
-        if (isNaN(lat) || isNaN(lng)) return res.status(400).json({ error: "lat e lng obrigatórios." });
-
-        const est = await executeQuery(
-            "SELECT id_estabelecimento, latitude, longitude, taxa_base, preco_km FROM estabelecimento WHERE slug = ?",
-            [req.params.slug]
-        );
-        if (est.length === 0) return res.status(404).json({ error: "Estabelecimento não encontrado." });
-        const estab = est[0];
-
-        // motoboy ativo: online primeiro; senão o mais recente
-        const mots = await executeQuery(
-            `SELECT * FROM motorista WHERE id_estabelecimento = ?
-             ORDER BY (status_trabalho = 'online') DESC, id_motorista DESC LIMIT 1`,
-            [estab.id_estabelecimento]
-        );
-        const m = mots[0];
-        const motoboyConfigurado = m && (m.usa_zonas || (m.modo_cobranca === "KM" ? num(m.valor_km) > 0 : num(m.valor_fixo) >= 0 && m.valor_fixo !== null));
-
-        if (!motoboyConfigurado) {
-            // compatibilidade: regra antiga do estabelecimento (taxa_base + preco_km)
-            if (estab.latitude === null || estab.longitude === null)
-                return res.status(422).json({ error: "Estabelecimento sem coordenadas cadastradas." });
-            const rota = await distanciaRotaKm(Number(estab.latitude), Number(estab.longitude), lat, lng);
-            const v = round2(Number(estab.taxa_base || 0) + rota.km * Number(estab.preco_km || 0));
-            return res.status(200).json({ valor: v, origem: "estabelecimento", zona: null, distancia_km: round2(rota.km), distancia_fonte: rota.fonte });
-        }
-
-        const zonas = m.usa_zonas
-            ? await executeQuery("SELECT * FROM motorista_rota_zona WHERE id_motorista = ? AND ativo = 1", [m.id_motorista])
-            : [];
-        return res.status(200).json(await calcularFrete(m, zonas, estab, lat, lng));
-    } catch (e) { return res.status(500).json({ error: e.message }); }
+        return res.status(200).json(await calcularFretePorSlug(req.params.slug, lat, lng));
+    } catch (e) { return res.status(e.status || 500).json({ error: e.message }); }
 });
+
+// ---------- ANTIFRAUDE DA ENTREGA (usado por /pix/gerar e /pedidos/publico) ----------
+// Regras: o servidor NUNCA confia no frete enviado pelo navegador. Ele recalcula o frete pelas
+// coordenadas do pino e confere se a cidade/UF digitadas batem com o lugar onde o pino está.
+const NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse";
+const cacheCidadePino = new Map(); // "lat,lng" -> { nomes:[...], uf:"SP" }
+
+function normalizarTexto(t) {
+    return String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+// Devolve { nomes, uf } do local do pino, ou null se o serviço de mapas estiver fora do ar.
+async function cidadeDoPino(lat, lng) {
+    const chave = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    if (cacheCidadePino.has(chave)) return cacheCidadePino.get(chave);
+    try {
+        const r = await axios.get(NOMINATIM_REVERSE_URL, {
+            params: { format: "jsonv2", lat, lon: lng, addressdetails: 1, zoom: 14, "accept-language": "pt-BR" },
+            headers: { "User-Agent": "99Burger-Checkout/1.0" },
+            timeout: 4000
+        });
+        const a = r.data && r.data.address;
+        if (!a) return null;
+        const nomes = [a.city, a.town, a.village, a.municipality, a.city_district]
+            .filter(Boolean).map(normalizarTexto).filter(Boolean);
+        if (nomes.length === 0) return null;
+        const iso = String(a["ISO3166-2-lvl4"] || "");
+        const res = { nomes, uf: iso.startsWith("BR-") ? iso.slice(3) : "" };
+        if (cacheCidadePino.size > 500) cacheCidadePino.clear();
+        cacheCidadePino.set(chave, res);
+        return res;
+    } catch (e) {
+        console.warn("[Entrega] Reverse geocode indisponível:", e.message);
+        return null;
+    }
+}
+
+function pedidoEhEntrega(p) {
+    const local = String(p.local_consumo || "DELIVERY").trim().toUpperCase();
+    return local !== "RETIRADA" || Number(p.vl_entrega) > 0;
+}
+
+// Lança Error com .status se algo não bater. Devolve { frete, lat, lng, rota } quando está tudo certo.
+async function validarEntregaPublica(slug, p) {
+    const erro = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
+
+    const lat = parseFloat(p.lat_entrega), lng = parseFloat(p.lng_entrega);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng))
+        throw erro(400, "Localização da entrega não informada. Confirme o pino no mapa e tente de novo.");
+
+    // 1) recalcula o frete no servidor
+    const calc = await calcularFretePorSlug(slug, lat, lng);
+    const freteServidor = round2(Number(calc.valor));
+    const freteInformado = round2(Number(p.vl_entrega) || 0);
+    if (Math.abs(freteServidor - freteInformado) > 0.01) {
+        console.warn(`[Entrega] Frete divergente (${slug}): informado ${freteInformado} x servidor ${freteServidor} | pino ${lat},${lng}`);
+        throw erro(409, `A taxa de entrega para o local marcado no mapa é R$ ${freteServidor.toFixed(2).replace(".", ",")}. Confira o endereço e o pino e tente de novo.`);
+    }
+
+    // 2) a cidade/UF digitadas precisam bater com o lugar do pino
+    const cidadeDigitada = normalizarTexto(p.cidade_entrega);
+    const ufDigitada = String(p.uf_entrega || "").trim().toUpperCase();
+    if (!cidadeDigitada) throw erro(400, "Informe a cidade da entrega.");
+
+    const doPino = await cidadeDoPino(lat, lng);
+    if (doPino) {
+        const cidadeBate = doPino.nomes.some(n => n === cidadeDigitada || n.includes(cidadeDigitada) || cidadeDigitada.includes(n));
+        const ufBate = !doPino.uf || !ufDigitada || doPino.uf === ufDigitada;
+        if (!cidadeBate || !ufBate) {
+            console.warn(`[Entrega] Endereço x pino divergentes (${slug}): digitado "${p.cidade_entrega}/${ufDigitada}" | pino em "${doPino.nomes[0]}/${doPino.uf}"`);
+            throw erro(422, `A cidade digitada (${p.cidade_entrega}) não confere com o local marcado no mapa (${doPino.nomes[0]}). Ajuste o pino ou o endereço para o mesmo lugar.`);
+        }
+    }
+
+    return { frete: freteServidor, lat, lng, rota: `https://www.google.com/maps?q=${lat},${lng}`, distancia_km: calc.distancia_km };
+}
 
 // =====================================================================
 // COLE NO index.js (junto dos outros endpoints, antes do app.listen)
