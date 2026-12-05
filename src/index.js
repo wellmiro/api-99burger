@@ -227,6 +227,8 @@ app.get("/produtos/cardapio", token.ValidateJWT, function (request, response) {
         // Se for preço, garante que não seja negativo
         let valor = body[chave];
         if (chave === 'preco') valor = Math.max(0, parseFloat(valor));
+        // Estoque nunca pode ficar negativo
+        if (chave === 'qtd') valor = Math.max(0, Number(valor) || 0);
         valores.push(valor);
       }
     });
@@ -294,7 +296,7 @@ app.post("/produtos", token.ValidateJWT, function (req, res) {
         descricao || "",
         Math.max(0, parseFloat(preco)),
         url_foto || "",
-        qtd || 0,
+        Math.max(0, Number(qtd) || 0),
         qtd_max || 0,
         qtd_min || 0,
         unidadeFinal,
@@ -767,7 +769,7 @@ app.post('/insumos', token.ValidateJWT, (req, res) => {
     VALUES (?, ?, ?, ?, ?, ?)
   `;
   
-  db.query(sql, [id_estabelecimento, nome, unidadeSegura, qtd_atual || 0, qtd_minima || 0, custo_unitario || 0], (err, result) => {
+  db.query(sql, [id_estabelecimento, nome, unidadeSegura, Math.max(0, Number(qtd_atual) || 0), qtd_minima || 0, custo_unitario || 0], (err, result) => {
     if (err) {
       console.error("Erro ao cadastrar insumo:", err);
       return res.status(500).json({ erro: "Erro ao cadastrar insumo" });
@@ -2894,7 +2896,7 @@ const atualizarStatusPedido = async (req, res) => {
 
                 for (const item of itens) {
                     await executeQuery(
-                        `UPDATE produto SET qtd = qtd - ? WHERE id_produto = ? AND id_estabelecimento = ?`,
+                        `UPDATE produto SET qtd = GREATEST(0, COALESCE(qtd, 0) - ?) WHERE id_produto = ? AND id_estabelecimento = ?`,
                         [item.qtd_item, item.id_produto, id_estabelecimento]
                     );
                 }
@@ -2911,7 +2913,7 @@ const atualizarStatusPedido = async (req, res) => {
                 for (const insumo of insumos) {
                     const totalConsumido = insumo.qtd_item * insumo.qtd_consumida;
                     await executeQuery(
-                        `UPDATE insumo SET qtd_atual = qtd_atual - ? WHERE id_insumo = ? AND id_estabelecimento = ?`,
+                        `UPDATE insumo SET qtd_atual = GREATEST(0, COALESCE(qtd_atual, 0) - ?) WHERE id_insumo = ? AND id_estabelecimento = ?`,
                         [totalConsumido, insumo.id_insumo, id_estabelecimento]
                     );
                 }
@@ -3051,7 +3053,7 @@ app.put('/insumos/:id_insumo', token.ValidateJWT, (req, res) => {
     WHERE id_insumo = ? AND id_estabelecimento = ?
   `;
 
-  db.query(sql, [nome, unidadeSegura, qtd_atual, qtd_minima, custo_unitario, id_insumo, id_estabelecimento], (err, result) => {
+  db.query(sql, [nome, unidadeSegura, Math.max(0, Number(qtd_atual) || 0), qtd_minima, custo_unitario, id_insumo, id_estabelecimento], (err, result) => {
     if (err) {
       console.error("Erro ao atualizar insumo:", err);
       return res.status(500).json({ erro: "Erro ao atualizar insumo" });
@@ -4224,7 +4226,7 @@ async function recalcularEstoqueProduto(id_produto, id_estabelecimento) {
     }
 
     const capacidades = rows.map(item => {
-        const estoque = parseFloat(item.qtd_atual) || 0;
+        const estoque = Math.max(0, parseFloat(item.qtd_atual) || 0);
         const consome = parseFloat(item.qtd_consumida) || 0;
         return consome > 0 ? estoque / consome : 999999;
     });
@@ -4232,6 +4234,7 @@ async function recalcularEstoqueProduto(id_produto, id_estabelecimento) {
     let estoqueReal = Math.min(...capacidades);
     estoqueReal = rows[0].unidade_medida === 'UN' ? Math.floor(estoqueReal) : parseFloat(estoqueReal.toFixed(3));
 
+    estoqueReal = Math.max(0, Number(estoqueReal) || 0);
     await executeQuery("UPDATE produto SET qtd = ? WHERE id_produto = ?", [estoqueReal, id_produto]);
     return estoqueReal;
 }
