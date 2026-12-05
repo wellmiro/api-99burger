@@ -1512,6 +1512,11 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
     const id_estabelecimento = request.id_estabelecimento;
 
     try {
+        try {
+            await cancelarDebitoRepasse(idPedido, id_estabelecimento);
+        } catch (ledgerErr) {
+            console.error(`[Ledger] Erro ao cancelar repasse do pedido excluído ${idPedido}:`, ledgerErr.message);
+        }
         await executeQuery("DELETE FROM divisao_pagamento WHERE id_pedido = ?", [idPedido]);
         await executeQuery("DELETE FROM pedido_item WHERE id_pedido = ?", [idPedido]);
         await executeQuery("DELETE FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?", [idPedido, id_estabelecimento]);
@@ -2111,9 +2116,10 @@ app.put("/corridas/:id_corrida/status", token.ValidateJWT, async function (req, 
         }
 
         const sql = "UPDATE pedido SET status = ?, placa = ? WHERE id_pedido = ? AND status <> 'C'";
-        await executeQuery(sql, [novoStatus, updatePlaca, id_pedido]);
+        const updCorrida = await executeQuery(sql, [novoStatus, updatePlaca, id_pedido]);
 
-        if (novoStatus === 'F') {
+        // Pedido cancelado não é atualizado acima, então também não pode gerar débito
+        if (novoStatus === 'F' && updCorrida.affectedRows > 0) {
             try {
                 await registrarDebitoRepasse(id_pedido);
             } catch (ledgerErr) {
@@ -3325,21 +3331,31 @@ function executeQuery(sql, params = []) {
 // TAXA DA PLATAFORMA 99BURGER + LEDGER DE REPASSE (conta corrente de compensação)
 //
 // Pix online : application_fee = comissão + taxa do motoboy (+ saldo devedor antigo, se houver)
-// Dinheiro/Cartão na entrega: ao finalizar ('F') grava um DÉBITO em repasse_lancamento
+// Dinheiro/Cartão no CARDÁPIO DIGITAL (session_id preenchido): SOMENTE quando o pedido é finalizado
+//   ('F') grava um DÉBITO em repasse_lancamento (idempotente por id_pedido). Pedidos do balcão/PDV
+//   (session_id nulo ou vazio) NUNCA geram débito. Cancelado ('C') => cancela o débito ainda em aberto.
 // Próximo Pix da loja: o débito é RESERVADO e embutido no application_fee; ao aprovar vira
 // CONFIRMADO; se o Pix for cancelado/expirar/for estornado, a reserva é LIBERADA (volta ao débito).
 //
 // Variáveis de ambiente (todas opcionais):
 //   COMISSAO_LIMITE_FAIXA=10           pedidos até esse valor pagam 1%, acima pagam 2%
 //   SPLIT_INCLUI_TAXA_MOTOBOY=true     inclui a taxa de entrega no application_fee
-//   APPLICATION_FEE_TETO_PERCENTUAL=50 teto (% do Pix) para o ABATIMENTO de dívida antiga
+//   REPASSE_TETO_PERCENTUAL=95         teto (% do Pix) do application_fee total (taxa do pedido + abatimento)
+//   REPASSE_MINIMO_LOJISTA=1           valor mínimo (R$) que sempre sobra para o lojista no Pix
 //   PIX_EXPIRA_MINUTOS=60              validade do QR Code (0 = padrão do Mercado Pago)
 // ===================================================================================
 const crypto = require('crypto');
 
 const LIMITE_FAIXA_COMISSAO = Number(process.env.COMISSAO_LIMITE_FAIXA || 10);
 const SPLIT_INCLUI_TAXA_MOTOBOY = String(process.env.SPLIT_INCLUI_TAXA_MOTOBOY || 'true').toLowerCase() !== 'false';
-const TETO_ABATIMENTO_PERCENTUAL = Number(process.env.APPLICATION_FEE_TETO_PERCENTUAL || 50);
+const TETO_ABATIMENTO_PERCENTUAL = (() => {
+    const n = Number(process.env.REPASSE_TETO_PERCENTUAL);
+    return Number.isFinite(n) && n > 0 && n <= 100 ? n : 95;
+})();
+const MINIMO_LOJISTA_CENTS = (() => {
+    const n = Number(process.env.REPASSE_MINIMO_LOJISTA ?? 1);
+    return Math.round((Number.isFinite(n) && n >= 0 ? n : 1) * 100);
+})();
 const PIX_EXPIRA_MINUTOS = Number(process.env.PIX_EXPIRA_MINUTOS || 60);
 
 function emCentavos(v) { return Math.round((Number(v) || 0) * 100); }
@@ -3358,7 +3374,8 @@ function dataExpiracaoPix(minutos) {
 }
 
 // Grava o débito (taxa do motoboy + comissão) de um pedido do cardápio digital pago FORA do Pix online.
-// Idempotente (UNIQUE id_pedido). Chamado quando o pedido vira 'F'.
+// Só gera débito se: status = 'F' + session_id preenchido (cardápio digital) + pagamento não é Pix online.
+// Idempotente: nunca duplica o id_pedido, mesmo que o status 'F' seja salvo mais de uma vez.
 async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     const params = [id_pedido];
     let filtroEstab = '';
@@ -3368,7 +3385,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     }
 
     const rows = await executeQuery(
-        `SELECT p.id_pedido, p.id_estabelecimento, p.forma_pagamento, p.vl_total, p.vl_entrega,
+        `SELECT p.id_pedido, p.id_estabelecimento, p.status, p.forma_pagamento, p.vl_total, p.vl_entrega,
                 p.local_consumo, p.session_id, p.mp_payment_id, p.placa, e.mp_access_token
            FROM pedido p
            INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
@@ -3378,10 +3395,16 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     if (rows.length === 0) return { registrado: false, motivo: 'pedido_nao_encontrado' };
     const p = rows[0];
 
-    if (!p.session_id) return { registrado: false, motivo: 'fora_do_cardapio_digital' };
+    // Só pedido FINALIZADO gera débito
+    if (String(p.status || '').toUpperCase() !== 'F') return { registrado: false, motivo: 'pedido_nao_finalizado' };
 
-    const ehPix = String(p.forma_pagamento || '').toUpperCase().includes('PIX');
-    if (ehPix && p.mp_payment_id) return { registrado: false, motivo: 'pix_online_ja_dividido' };
+    // Só pedido do Cardápio Digital (balcão/PDV tem session_id nulo ou vazio)
+    if (String(p.session_id || '').trim() === '') return { registrado: false, motivo: 'fora_do_cardapio_digital' };
+
+    // Pix online já teve a comissão cobrada na hora (application_fee) — não gera débito
+    const formaPag = String(p.forma_pagamento || '').toUpperCase();
+    const ehPixOnline = formaPag.includes('PIX') && (!!p.mp_payment_id || formaPag.includes('ONLINE'));
+    if (ehPixOnline) return { registrado: false, motivo: 'pix_online_ja_dividido' };
 
     const lojaComSplit = !!p.mp_access_token && p.mp_access_token !== process.env.MP_ACCESS_TOKEN;
     if (!lojaComSplit) return { registrado: false, motivo: 'loja_sem_conta_mercado_pago_vinculada' };
@@ -3399,27 +3422,37 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
         } catch (e) { /* motorista é opcional no ledger */ }
     }
 
+    // Trava de idempotência: o NOT EXISTS protege mesmo sem UNIQUE no banco; o IGNORE cobre a corrida entre
+    // duas requisições simultâneas quando o UNIQUE (id_pedido) existe.
     const r = await executeQuery(
         `INSERT IGNORE INTO repasse_lancamento
             (id_estabelecimento, id_pedido, id_motorista, forma_pagamento,
              vl_taxa_motoboy, vl_comissao, vl_motoboy_aberto, vl_comissao_aberto, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ABERTO')`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'ABERTO' FROM DUAL
+          WHERE NOT EXISTS (SELECT 1 FROM repasse_lancamento WHERE id_pedido = ?)`,
         [p.id_estabelecimento, p.id_pedido, idMotorista, String(p.forma_pagamento || '').slice(0, 50),
-         taxaMotoboy, comissao, taxaMotoboy, comissao]
+         taxaMotoboy, comissao, taxaMotoboy, comissao, p.id_pedido]
     );
 
     console.log(`[Ledger] Pedido ${id_pedido}: débito motoboy ${taxaMotoboy.toFixed(2)} + comissão ${comissao.toFixed(2)} (${r.affectedRows === 1 ? 'novo' : 'já existia'})`);
     return { registrado: r.affectedRows === 1, vl_taxa_motoboy: taxaMotoboy, vl_comissao: comissao };
 }
 
-// Pedido cancelado depois de finalizado: cancela o débito se ainda não foi abatido em nenhum Pix
-async function cancelarDebitoRepasse(id_pedido) {
+// Pedido cancelado: zera a parte do débito que ainda está EM ABERTO (inclusive se já foi abatida em parte).
+// O que já foi quitado/confirmado em um Pix anterior não volta sozinho (exigiria estorno do application_fee).
+// Linhas já abatidas por uma reserva ainda pendente não são restauradas depois, pois ficam CANCELADO.
+async function cancelarDebitoRepasse(id_pedido, id_estabelecimento = null) {
+    const params = [id_pedido];
+    let filtroEstab = '';
+    if (id_estabelecimento) {
+        filtroEstab = 'AND id_estabelecimento = ?';
+        params.push(id_estabelecimento);
+    }
     await executeQuery(
         `UPDATE repasse_lancamento
             SET status = 'CANCELADO', vl_motoboy_aberto = 0, vl_comissao_aberto = 0
-          WHERE id_pedido = ? AND status = 'ABERTO'
-            AND vl_motoboy_aberto = vl_taxa_motoboy AND vl_comissao_aberto = vl_comissao`,
-        [id_pedido]
+          WHERE id_pedido = ? AND status = 'ABERTO' ${filtroEstab}`,
+        params
     );
 }
 
@@ -3468,7 +3501,10 @@ async function liberarReservasVencidasConn(conn, id_estabelecimento) {
 // baseFeeCents = comissão + taxa do motoboy deste próprio pedido.
 async function reservarCompensacao(id_estabelecimento, valorPix, baseFeeCents, reservaRef) {
     const vazio = { motoCents: 0, comCents: 0, totalCents: 0 };
-    const tetoCents = Math.floor(emCentavos(valorPix) * TETO_ABATIMENTO_PERCENTUAL / 100);
+    // Teto do application_fee TOTAL (taxa do pedido + abatimento): 95% do Pix, sempre sobrando o mínimo do lojista
+    const tetoPercentCents = Math.floor(emCentavos(valorPix) * TETO_ABATIMENTO_PERCENTUAL / 100);
+    const tetoMinimoCents = emCentavos(valorPix) - MINIMO_LOJISTA_CENTS;
+    const tetoCents = Math.min(tetoPercentCents, tetoMinimoCents);
     let folga = tetoCents - baseFeeCents;
     if (folga <= 0) return vazio;
 
