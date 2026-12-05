@@ -4965,7 +4965,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         // Trava as linhas elegíveis: outra execução simultânea espera e depois não enxerga mais esses pedidos
         const pedidos = await queryConn(
             conn,
-            `SELECT id_pedido, vl_entrega FROM pedido
+            `SELECT id_pedido, vl_entrega, DATE_FORMAT(dt_pedido, '%Y-%m-%d') AS dia FROM pedido
               WHERE id_estabelecimento = ? AND id_motorista = ? AND status = 'F'
                 AND vl_entrega > 0 AND id_repasse_motoboy IS NULL AND dt_pedido >= ?
               FOR UPDATE`,
@@ -4997,6 +4997,9 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
             status: 'PROCESSANDO'
         };
         if (cols.has('qtd_pedidos')) dados.qtd_pedidos = qtdPedidos;
+        if (cols.has('qtd_entregas')) dados.qtd_entregas = qtdPedidos;
+        // data_turno = dia do pedido mais antigo do lote (o turno que cruza a meia-noite fica com o dia em que abriu)
+        if (cols.has('data_turno')) dados.data_turno = pedidos.map(p => p.dia).filter(Boolean).sort()[0] || null;
         if (cols.has('chave_pix')) dados.chave_pix = chave || null;
         const campos = Object.keys(dados).filter(c => cols.has(c));
 
@@ -5170,13 +5173,15 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
                 const ultima = repasseMotoboyUltimaFalha.get(chaveFalha);
                 if (!forcar && ultima && Date.now() - ultima < REPASSE_MOTOBOY_RETRY_MS) {
                     rLoja.repasses.push({ id_motorista: g.id_motorista, status: 'AGUARDANDO_NOVA_TENTATIVA' });
+                    console.log(`${tag}: motorista ${g.id_motorista} em espera de nova tentativa (falha anterior há ${Math.round((Date.now() - ultima) / 60000)} min; reinicie o servidor ou use a rota manual para forçar).`);
                     continue;
                 }
 
                 const r = await repassarParaMotoboy(lojaPagadora, g.id_motorista, dataCorte);
-                if (['ERRO', 'SEM_CHAVE_PIX', 'ERRO_INTERNO'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
+                if (['ERRO', 'SEM_CHAVE_PIX'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
                 else repasseMotoboyUltimaFalha.delete(chaveFalha);
                 rLoja.repasses.push(r);
+                console.log(`${tag}: motorista ${g.id_motorista} -> ${r.status}${r.erro ? ' (' + r.erro + ')' : ''}`);
             }
         } catch (e) {
             console.error(`${tag}: ERRO -`, e.message);
