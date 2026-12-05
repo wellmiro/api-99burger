@@ -4718,6 +4718,7 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //
 // Variáveis de ambiente (todas opcionais):
 //   REPASSE_MOTOBOY_AUTO=false              desliga a rotina agendada (a rota manual continua funcionando)
+//   REPASSE_MOTOBOY_LOJAS_TOKEN_PLATAFORMA=1,2  ids de lojas autorizadas a pagar com o MP_ACCESS_TOKEN da plataforma (padrão: nenhuma)
 //   REPASSE_MOTOBOY_DATA_INICIO=YYYY-MM-DD  data de corte (padrão: 00:00 de ontem no fuso da loja)
 //   REPASSE_MOTOBOY_RETRY_MIN=60            espera (min) antes de tentar de novo um motoboy que falhou
 //   REPASSE_MOTOBOY_DESCONTO_PERCENTUAL=2   desconto (%) sobre o total das taxas de entrega (valor_bruto); 0 = sem desconto
@@ -5085,31 +5086,69 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
     let filtro = '';
     if (idEstabelecimento) { filtro = 'AND id_estabelecimento = ?'; params.push(idEstabelecimento); }
 
+    // Não filtra por mp_access_token nem por "status" no SQL: lojas descartadas em silêncio eram a causa de
+    // "nada acontece e nada é gravado". Toda decisão de pular uma loja é tomada em JS e vai para o log.
+    // O filtro de loja desativada só entra se a coluna existir, e só exclui valores explícitos de "inativo".
+    const colsEstab = await obterColunas('estabelecimento');
+    const filtroAtiva = colsEstab.has('status')
+        ? "AND (status IS NULL OR CAST(status AS CHAR) NOT IN ('0','N','I'))"
+        : '';
+    const colMpToken = colsEstab.has('mp_access_token') ? 'mp_access_token' : 'NULL AS mp_access_token';
+    const colFuso = colsEstab.has('fuso_horario_cidade') ? 'fuso_horario_cidade' : 'NULL AS fuso_horario_cidade';
+
     const lojas = await executeQuery(
-        `SELECT id_estabelecimento, horario_abertura, horario_fechamento, fuso_horario_cidade, mp_access_token
+        `SELECT id_estabelecimento, horario_abertura, horario_fechamento, ${colFuso}, ${colMpToken}
            FROM estabelecimento
-          WHERE status = 1 AND mp_access_token IS NOT NULL AND mp_access_token <> '' ${filtro}`,
+          WHERE 1 = 1 ${filtroAtiva} ${filtro}`,
         params
+    );
+
+    const tokenPlataforma = process.env.MP_ACCESS_TOKEN || '';
+    // Lojas (ids separados por vírgula) autorizadas a pagar motoboy com a conta Mercado Pago da PLATAFORMA.
+    // Padrão: vazio (nenhuma). Exemplo no Render: REPASSE_MOTOBOY_LOJAS_TOKEN_PLATAFORMA=1
+    const lojasTokenPlataforma = new Set(
+        String(process.env.REPASSE_MOTOBOY_LOJAS_TOKEN_PLATAFORMA || '')
+            .split(',').map(x => x.trim()).filter(Boolean)
     );
 
     const resultado = [];
     for (const loja of lojas) {
         const rLoja = { id_estabelecimento: loja.id_estabelecimento, repasses: [] };
+        const tag = `[RepasseMotoboy] estab ${loja.id_estabelecimento}`;
         try {
-            // Token igual ao da plataforma = loja sem conta própria vinculada: nunca paga com o dinheiro da plataforma
-            if (loja.mp_access_token === process.env.MP_ACCESS_TOKEN) {
+            // 1) Qual token paga o Pix?
+            const tokenLoja = String(loja.mp_access_token || '').trim();
+            const permitePlataforma = lojasTokenPlataforma.has(String(loja.id_estabelecimento));
+            let tokenParaPagar = tokenLoja;
+            if (!tokenLoja) {
+                if (permitePlataforma && tokenPlataforma) tokenParaPagar = tokenPlataforma;
+                else {
+                    rLoja.pulado = 'loja_sem_mp_access_token';
+                    console.warn(`${tag}: PULADA - sem mp_access_token próprio. Para pagar com a conta da plataforma, inclua o id em REPASSE_MOTOBOY_LOJAS_TOKEN_PLATAFORMA.`);
+                    resultado.push(rLoja);
+                    continue;
+                }
+            } else if (tokenPlataforma && tokenLoja === tokenPlataforma && !permitePlataforma) {
+                // Token igual ao da plataforma = loja sem conta própria vinculada: nunca paga com o dinheiro da plataforma
+                // a menos que o id da loja esteja liberado na variável acima.
                 rLoja.pulado = 'loja_sem_conta_mercado_pago_propria';
+                console.warn(`${tag}: PULADA - mp_access_token é igual ao MP_ACCESS_TOKEN da plataforma. Para liberar, inclua o id em REPASSE_MOTOBOY_LOJAS_TOKEN_PLATAFORMA.`);
                 resultado.push(rLoja);
                 continue;
             }
+            const lojaPagadora = { ...loja, mp_access_token: tokenParaPagar };
 
+            // 2) Está na janela pós-fechamento?
             const agora = agoraNoFuso(loja.fuso_horario_cidade);
-            if (!forcar && !dentroDaJanelaDeRepasse(agora.hora, loja.horario_abertura, loja.horario_fechamento)) {
+            const naJanela = dentroDaJanelaDeRepasse(agora.hora, loja.horario_abertura, loja.horario_fechamento);
+            if (!forcar && !naJanela) {
                 rLoja.pulado = 'fora_da_janela_pos_fechamento';
+                console.log(`${tag}: fora da janela (agora ${agora.hora} no fuso da loja; abre ${loja.horario_abertura}, fecha ${loja.horario_fechamento}).`);
                 resultado.push(rLoja);
                 continue;
             }
 
+            // 3) Data de corte
             const corteEnv = /^\d{4}-\d{2}-\d{2}$/.test(String(process.env.REPASSE_MOTOBOY_DATA_INICIO || ''))
                 ? process.env.REPASSE_MOTOBOY_DATA_INICIO : null;
             const corteManual = /^\d{4}-\d{2}-\d{2}$/.test(String(dataInicio || '')) ? dataInicio : null;
@@ -5124,6 +5163,7 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
                   GROUP BY id_motorista`,
                 [loja.id_estabelecimento, dataCorte]
             );
+            console.log(`${tag}: na janela (agora ${agora.hora}); corte ${dataCorte}; ${grupos.length} motoboy(s) com pedidos elegíveis.`);
 
             for (const g of grupos) {
                 const chaveFalha = `${loja.id_estabelecimento}:${g.id_motorista}`;
@@ -5133,13 +5173,13 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
                     continue;
                 }
 
-                const r = await repassarParaMotoboy(loja, g.id_motorista, dataCorte);
+                const r = await repassarParaMotoboy(lojaPagadora, g.id_motorista, dataCorte);
                 if (['ERRO', 'SEM_CHAVE_PIX', 'ERRO_INTERNO'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
                 else repasseMotoboyUltimaFalha.delete(chaveFalha);
                 rLoja.repasses.push(r);
             }
         } catch (e) {
-            console.error(`[RepasseMotoboy] Erro na loja ${loja.id_estabelecimento}:`, e.message);
+            console.error(`${tag}: ERRO -`, e.message);
             rLoja.erro = e.message;
         }
         resultado.push(rLoja);
@@ -5152,7 +5192,8 @@ async function rodarRotinaRepasseMotoboy() {
     if (repasseMotoboyEmExecucao) return;
     repasseMotoboyEmExecucao = true;
     try {
-        await processarRepassesMotoboy({ forcar: false });
+        const r = await processarRepassesMotoboy({ forcar: false });
+        console.log(`[RepasseMotoboy] Rotina concluída: ${r.length} loja(s) avaliada(s).`);
     } catch (e) {
         console.error('[RepasseMotoboy] Erro na rotina agendada:', e.message);
     } finally {
@@ -5162,7 +5203,12 @@ async function rodarRotinaRepasseMotoboy() {
 
 if (String(process.env.REPASSE_MOTOBOY_AUTO || 'true').toLowerCase() !== 'false') {
     setInterval(rodarRotinaRepasseMotoboy, REPASSE_MOTOBOY_INTERVALO_MS);
-    console.log('[RepasseMotoboy] Rotina agendada a cada 5 minutos.');
+    // Roda também logo após subir o servidor: no Render cada deploy/reinício zera o setInterval, e se o
+    // servidor reinicia com frequência menor que 5 min a rotina nunca chegava a disparar.
+    // O atraso curto dá tempo da conexão com o banco ficar pronta. A trava contra pagamento duplicado
+    // continua valendo (flag repasseMotoboyEmExecucao + SELECT ... FOR UPDATE + id_repasse_motoboy).
+    setTimeout(rodarRotinaRepasseMotoboy, 15 * 1000);
+    console.log('[RepasseMotoboy] Rotina agendada a cada 5 minutos (e uma execução 15s após iniciar).');
 }
 
 // Dispara/testa o fechamento manualmente (só da loja do usuário logado; ignora janela de horário e espera)
