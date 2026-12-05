@@ -4770,6 +4770,11 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //   REPASSE_MOTOBOY_DATA_INICIO=YYYY-MM-DD  data de corte (padrão: 00:00 de ontem no fuso da loja)
 //   REPASSE_MOTOBOY_RETRY_MIN=60            espera (min) antes de tentar de novo um motoboy que falhou
 //   REPASSE_MOTOBOY_DESCONTO_PERCENTUAL=2   desconto (%) sobre o total das taxas de entrega (valor_bruto); 0 = sem desconto
+//   REPASSE_MOTOBOY_MODO=auto               'auto' (padrão) paga via Mercado Pago Payouts; 'manual' NÃO chama o Payouts: gera o
+//                                           Pix Copia e Cola (BR Code estático) no fechamento, loga no console e deixa o repasse
+//                                           como PENDENTE_PAGAMENTO (consulta: GET /motoboys/repasses-pendentes; baixa:
+//                                           POST /motoboys/repasses/:id/marcar-pago). No modo manual a loja não precisa de mp_access_token.
+//   REPASSE_MOTOBOY_CIDADE=PILAR DO SUL     cidade gravada no BR Code (campo 60, máx. 15 caracteres)
 //   MP_CLIENT_ID / MP_CLIENT_SECRET         renovação do token OAuth da loja (usa estabelecimento.mp_refresh_token)
 //   MP_PAYOUT_NOTIFICATION_URL              notification_url enviada no Payout (opcional)
 //   MP_PAYOUT_PRIVATE_KEY                   chave privada PEM (RSA ou EC) para assinar o corpo do Payout (opcional).
@@ -4777,6 +4782,11 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //                                           No Render pode colar o PEM com quebras reais ou com \n literais.
 // ===================================================================================
 const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
+
+// Modo do repasse: 'auto' = Mercado Pago Payouts (padrão) | 'manual' = gera Pix Copia e Cola e fica PENDENTE_PAGAMENTO
+const REPASSE_MOTOBOY_MODO = String(process.env.REPASSE_MOTOBOY_MODO || 'auto').toLowerCase();
+// Cidade usada no BR Code do modo manual
+const REPASSE_MOTOBOY_CIDADE = process.env.REPASSE_MOTOBOY_CIDADE || 'PILAR DO SUL';
 
 // Desconto padrão sobre o total das taxas de entrega (valor_bruto) de cada repasse.
 // Padrão 2%; pode ser alterado no Render pela variável REPASSE_MOTOBOY_DESCONTO_PERCENTUAL, sem mexer no código.
@@ -5009,6 +5019,112 @@ async function atribuirMotoboyUnicoAosPedidos(idEstabelecimento, dataCorte) {
     return r.affectedRows || 0;
 }
 
+// -----------------------------------------------------------------------------------
+// PIX COPIA E COLA (BR Code estático) - usado quando REPASSE_MOTOBOY_MODO=manual
+// Segue o Manual de Padrões para Iniciação do Pix (BCB): payload EMV com CRC16-CCITT (0x1021, init 0xFFFF).
+// -----------------------------------------------------------------------------------
+function crc16Pix(payload) {
+    let crc = 0xFFFF;
+    const bytes = Buffer.from(String(payload), 'utf8');
+    for (const b of bytes) {
+        crc ^= (b << 8);
+        for (let i = 0; i < 8; i++) {
+            crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+            crc &= 0xFFFF;
+        }
+    }
+    return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function cpfValidoPix(d) {
+    if (!/^\d{11}$/.test(d) || /^(\d)\1{10}$/.test(d)) return false;
+    for (const t of [9, 10]) {
+        let soma = 0;
+        for (let i = 0; i < t; i++) soma += Number(d[i]) * (t + 1 - i);
+        const dv = ((soma * 10) % 11) % 10;
+        if (dv !== Number(d[t])) return false;
+    }
+    return true;
+}
+
+// Normaliza a chave Pix para o formato exigido no BR Code.
+// Suporta: CPF, CNPJ, e-mail, telefone (+55DDDNÚMERO) e chave aleatória (EVP/UUID). Lança Error se não reconhecer.
+function chavePixParaBRCode(chaveBruta) {
+    const raw = String(chaveBruta || '').trim();
+    if (!raw) throw new Error('Chave Pix vazia.');
+
+    // E-mail
+    if (raw.includes('@')) {
+        const email = raw.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Chave Pix (e-mail) inválida.');
+        return email;
+    }
+    // Chave aleatória (EVP)
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) return raw.toLowerCase();
+
+    const digitos = raw.replace(/\D/g, '');
+
+    // Telefone com + explícito
+    if (raw.startsWith('+')) {
+        if (digitos.length < 12 || digitos.length > 13) throw new Error('Chave Pix (telefone) inválida.');
+        return `+${digitos}`;
+    }
+    // CNPJ
+    if (digitos.length === 14) return digitos;
+    // CPF formatado (000.000.000-00) é CPF; telefone formatado "(11) 99999-9999" é telefone
+    const pareceCpfFormatado = /^\d{3}\.?\d{3}\.?\d{3}-?\d{2}$/.test(raw);
+    const pareceTelFormatado = /[()\s]/.test(raw);
+    if (digitos.length === 11) {
+        if (pareceTelFormatado) return `+55${digitos}`;
+        if (cpfValidoPix(digitos)) return digitos;
+        if (!pareceCpfFormatado || digitos[2] === '9') return `+55${digitos}`;
+        throw new Error('Chave Pix (CPF) inválida.');
+    }
+    if (digitos.length === 10) return `+55${digitos}`;                       // telefone fixo com DDD
+    if ((digitos.length === 12 || digitos.length === 13) && digitos.startsWith('55')) return `+${digitos}`;
+    throw new Error('Chave Pix não reconhecida (use CPF, CNPJ, e-mail, telefone ou chave aleatória).');
+}
+
+// Texto aceito nos campos nome/cidade: maiúsculas, sem acento e sem caracteres especiais.
+function limparTextoPix(texto, max, padrao) {
+    const t = String(texto || '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9 ]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, max)
+        .trim();
+    return t || padrao;
+}
+
+function campoEMV(id, valor) {
+    const v = String(valor);
+    return `${id}${String(v.length).padStart(2, '0')}${v}`;
+}
+
+// Gera o Pix Copia e Cola (BR Code estático) com valor fixo.
+function gerarPixCopiaECola({ chave, valor, nome, cidade }) {
+    const chaveNorm = chavePixParaBRCode(chave);
+    const valorNum = Number(valor);
+    if (!Number.isFinite(valorNum) || valorNum <= 0) throw new Error('Valor inválido para o Pix.');
+
+    const conta = campoEMV('00', 'br.gov.bcb.pix') + campoEMV('01', chaveNorm);
+    const payload =
+        campoEMV('00', '01') +
+        campoEMV('01', '11') +
+        campoEMV('26', conta) +
+        campoEMV('52', '0000') +
+        campoEMV('53', '986') +
+        campoEMV('54', valorNum.toFixed(2)) +
+        campoEMV('58', 'BR') +
+        campoEMV('59', limparTextoPix(nome, 25, 'MOTOBOY')) +
+        campoEMV('60', limparTextoPix(cidade, 15, 'PILAR DO SUL')) +
+        campoEMV('62', campoEMV('05', '***')) +
+        '6304';
+    return payload + crc16Pix(payload);
+}
+
 // Paga UM motoboy de UMA loja. Retorna um resumo (nunca lança por falha de negócio).
 async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
     const { conn, liberar } = await obterConexaoTransacao();
@@ -5109,6 +5225,42 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'SEM_CHAVE_PIX' };
     }
 
+    // MODO MANUAL: não chama o Mercado Pago. Gera o Pix Copia e Cola e deixa o repasse aguardando baixa manual.
+    // Os pedidos continuam vinculados ao repasse (id_repasse_motoboy), então não são cobrados de novo.
+    if (REPASSE_MOTOBOY_MODO === 'manual') {
+        try {
+            let nomeMotoboy = 'MOTOBOY';
+            try {
+                const rowsNome = await executeQuery(
+                    `SELECT u.nome FROM motorista m
+                       INNER JOIN usuario u ON u.id_usuario = m.id_usuario
+                      WHERE m.id_motorista = ? LIMIT 1`,
+                    [idMotorista]
+                );
+                if (rowsNome.length && String(rowsNome[0].nome || '').trim()) nomeMotoboy = String(rowsNome[0].nome).trim();
+            } catch (eNome) {
+                console.warn(`[RepasseMotoboy] Não foi possível buscar o nome do motorista ${idMotorista} (usando 'MOTOBOY'): ${eNome.message}`);
+            }
+
+            const brcode = gerarPixCopiaECola({ chave, valor: valorLiquido, nome: nomeMotoboy, cidade: REPASSE_MOTOBOY_CIDADE });
+
+            await executeQuery(
+                `UPDATE motoboy_repasse SET status = 'PENDENTE_PAGAMENTO', erro_mensagem = NULL WHERE id_repasse = ?`,
+                [idRepasse]
+            );
+            console.log(`[RepasseMotoboy] PENDENTE_PAGAMENTO: repasse ${idRepasse} motorista ${idMotorista} (${nomeMotoboy}) líquido R$ ${valorLiquido.toFixed(2)} (${qtdPedidos} pedido(s))\n   PIX COPIA E COLA: ${brcode}`);
+            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, pedidos: qtdPedidos, status: 'PENDENTE_PAGAMENTO', pix_copia_e_cola: brcode };
+        } catch (e) {
+            // Falha local (ex.: chave Pix em formato inválido): nada foi pago, então devolve os pedidos para nova tentativa
+            const msg = `Não foi possível gerar o Pix Copia e Cola: ${e.message}`;
+            try { await marcarRepasseFalha(idRepasse, 'ERRO', msg, true); } catch (e2) {
+                console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
+            }
+            console.error(`[RepasseMotoboy] ERRO no repasse ${idRepasse} (modo manual): ${msg}`);
+            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg, pedidos_liberados: true };
+        }
+    }
+
     let tokenMP = estab.mp_access_token;
     try {
         let resp;
@@ -5200,7 +5352,9 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
             const tokenLoja = String(loja.mp_access_token || '').trim();
             const permitePlataforma = lojasTokenPlataforma.has(String(loja.id_estabelecimento));
             let tokenParaPagar = tokenLoja;
-            if (!tokenLoja) {
+            if (REPASSE_MOTOBOY_MODO === 'manual') {
+                // Modo manual não usa o Mercado Pago: a loja não precisa de token (nada é enviado ao Payouts)
+            } else if (!tokenLoja) {
                 if (permitePlataforma && tokenPlataforma) tokenParaPagar = tokenPlataforma;
                 else {
                     rLoja.pulado = 'loja_sem_mp_access_token';
@@ -5312,6 +5466,68 @@ app.post('/motoboys/processar-repasses', token.ValidateJWT, async (req, res) => 
         return res.status(500).json({ error: e.message });
     } finally {
         repasseMotoboyEmExecucao = false;
+    }
+});
+
+// Lista os repasses aguardando pagamento manual (modo manual) da loja do usuário logado,
+// já com o nome do motoboy e o Pix Copia e Cola calculado.
+app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
+    try {
+        const id_estabelecimento = req.id_estabelecimento;
+        if (!id_estabelecimento) {
+            return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
+        }
+        const rows = await executeQuery(
+            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista, m.chave_pix AS chave_pix_motorista
+               FROM motoboy_repasse r
+               INNER JOIN motorista m ON m.id_motorista = r.id_motorista
+               LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
+              WHERE r.id_estabelecimento = ? AND r.status = 'PENDENTE_PAGAMENTO'
+              ORDER BY r.id_repasse DESC`,
+            [id_estabelecimento]
+        );
+        const repasses = rows.map(r => {
+            const chavePix = String(r.chave_pix || r.chave_pix_motorista || '').trim();
+            let pix = null;
+            try {
+                pix = gerarPixCopiaECola({ chave: chavePix, valor: r.valor_liquido, nome: r.nome_motorista, cidade: REPASSE_MOTOBOY_CIDADE });
+            } catch (e) {
+                console.warn(`[RepasseMotoboy] Repasse ${r.id_repasse}: não foi possível gerar o Pix Copia e Cola (${e.message})`);
+            }
+            const { chave_pix_motorista, ...resto } = r;
+            return { ...resto, pix_copia_e_cola: pix };
+        });
+        return res.status(200).json(repasses);
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro ao listar repasses pendentes:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// Baixa manual: marca como PAGO um repasse PENDENTE_PAGAMENTO da loja do usuário logado
+app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, res) => {
+    try {
+        const id_estabelecimento = req.id_estabelecimento;
+        const idRepasse = Number(req.params.id);
+        if (!id_estabelecimento) {
+            return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
+        }
+        if (!Number.isInteger(idRepasse) || idRepasse <= 0) {
+            return res.status(400).json({ error: 'Id de repasse inválido.' });
+        }
+        const r = await executeQuery(
+            `UPDATE motoboy_repasse
+                SET status = 'PAGO', pago_em = NOW(), erro_mensagem = 'Pago manualmente via Pix'
+              WHERE id_repasse = ? AND id_estabelecimento = ? AND status = 'PENDENTE_PAGAMENTO'`,
+            [idRepasse, id_estabelecimento]
+        );
+        if (!r.affectedRows) {
+            return res.status(404).json({ error: 'Repasse pendente não encontrado para este estabelecimento.' });
+        }
+        return res.status(200).json({ message: 'Repasse marcado como pago.', id_repasse: idRepasse });
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro ao marcar repasse como pago:', e);
+        return res.status(500).json({ error: e.message });
     }
 });
 
