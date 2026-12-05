@@ -795,6 +795,7 @@ app.put("/pedidos/atualizar_valor_total/:id_pedido", token.ValidateJWT, async fu
              WHERE id_pedido = ? AND id_estabelecimento = ?`,
             [idPedido, idPedido, id_estabelecimento]
         );
+        await sincronizarComissaoPedido(idPedido);
 
         const saldo = await recalcularSaldoPedido(idPedido, id_estabelecimento);
 
@@ -2518,8 +2519,8 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
 
         const result = await executeQuery(
             `INSERT INTO pedido 
-            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, vl_comissao)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
             [
                 p.id_usuario || req.id_usuario,
                 idEstab,
@@ -2620,6 +2621,7 @@ app.post('/pedidos/:id/itens', token.ValidateJWT, async (req, res) => {
             `UPDATE pedido SET vl_total = vl_total + ? WHERE id_pedido = ? AND id_estabelecimento = ?`,
             [totalItensNovos, id_pedido, idEstab]
         );
+        await sincronizarComissaoPedido(id_pedido);
 
         const saldo = await recalcularSaldoPedido(id_pedido, idEstab);
 
@@ -2733,7 +2735,11 @@ app.post('/pedidos/publico', async (req, res) => {
         agora.setHours(agora.getHours() - 3);
         const dtPedidoBrasilia = agora.toISOString().slice(0, 19).replace('T', ' ');
 
-        const session_id = p.session_id || null;
+        // Este endpoint É o Cardápio Digital: se o front não mandou session_id, gera um marcador
+        // para o pedido ser sempre reconhecido como cardápio (ledger de repasse depende disso).
+        const session_id = String(p.session_id || '').trim() || `cd-${crypto.randomUUID()}`;
+        // Comissão da plataforma: sempre gravada, qualquer forma de pagamento (Pix online, dinheiro, cartão).
+        const vl_comissao = calcularTaxaPlataforma(p.vl_total);
         const mp_payment_id = p.mp_payment_id ? String(p.mp_payment_id) : null;
 
         // 3. INSERT do Pedido (agora grava mp_payment_id, necessário pro estorno do Pix)
@@ -2743,8 +2749,8 @@ app.post('/pedidos/publico', async (req, res) => {
                 (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, 
                  forma_pagamento, vl_total, status, dt_pedido, endereco_entrega, 
                  rota, observacao, local_consumo, dinheiro, troco, session_id,
-                 mp_payment_id, mp_status, fone_cliente, mp_qr_code)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 mp_payment_id, mp_status, fone_cliente, mp_qr_code, vl_comissao)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                     null,
                     id_estabelecimento,
@@ -2765,7 +2771,8 @@ app.post('/pedidos/publico', async (req, res) => {
                     mp_payment_id,
                     mp_payment_id ? 'pending' : null,
                     p.fone_cliente ? String(p.fone_cliente).slice(0, 25) : null,
-                    (mp_payment_id && p.mp_qr_code) ? String(p.mp_qr_code) : null // copia-e-cola do Pix
+                    (mp_payment_id && p.mp_qr_code) ? String(p.mp_qr_code) : null, // copia-e-cola do Pix
+                    vl_comissao
                 ],
                 (err, res) => err ? reject(err) : resolve(res)
             );
@@ -3448,6 +3455,29 @@ function calcularTaxaPlataforma(valor) {
     return deCentavos(Math.round(emCentavos(valor) * percentual));
 }
 
+// Pedido do Cardápio Digital = tem session_id preenchido. Balcão/PDV/telefone/Delphi nunca têm.
+function ehPedidoCardapioDigital(sessionId) {
+    return String(sessionId || '').trim() !== '';
+}
+
+// Mantém pedido.vl_comissao sempre coerente com o vl_total atual:
+//   Cardápio Digital  -> calcularTaxaPlataforma(vl_total)  (mesma regra do application_fee e do ledger)
+//   Balcão/PDV        -> 0.00 (nunca gera cobrança)
+// Aceita uma conexão de transação (conn) ou usa o pool normal. Nunca lança erro (não derruba o fluxo do pedido).
+async function sincronizarComissaoPedido(id_pedido, conn = null) {
+    try {
+        const run = (sql, params) => conn ? queryConn(conn, sql, params) : executeQuery(sql, params);
+        const rows = await run('SELECT vl_total, session_id FROM pedido WHERE id_pedido = ?', [id_pedido]);
+        if (!rows.length) return null;
+        const comissao = ehPedidoCardapioDigital(rows[0].session_id) ? calcularTaxaPlataforma(rows[0].vl_total) : 0;
+        await run('UPDATE pedido SET vl_comissao = ? WHERE id_pedido = ? AND (vl_comissao IS NULL OR vl_comissao <> ?)', [comissao, id_pedido, comissao]);
+        return comissao;
+    } catch (e) {
+        console.error(`[Comissão] Falha ao sincronizar vl_comissao do pedido ${id_pedido}:`, e.message);
+        return null;
+    }
+}
+
 // date_of_expiration do Mercado Pago (relógio de Brasília, sem horário de verão)
 function dataExpiracaoPix(minutos) {
     const alvo = new Date(Date.now() + minutos * 60 * 1000 - 3 * 60 * 60 * 1000);
@@ -3481,6 +3511,9 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
 
     // Só pedido do Cardápio Digital (balcão/PDV tem session_id nulo ou vazio)
     if (String(p.session_id || '').trim() === '') return { registrado: false, motivo: 'fora_do_cardapio_digital' };
+
+    // Garante pedido.vl_comissao correto (vl_total pode ter mudado depois da criação), mesmo p/ Pix online
+    await sincronizarComissaoPedido(p.id_pedido);
 
     // Pix online já teve a comissão cobrada na hora (application_fee) — não gera débito
     const formaPag = String(p.forma_pagamento || '').toUpperCase();
@@ -4046,6 +4079,21 @@ async function confirmarPixEGerarNotificacao(mpPaymentId) {
             );
         } catch (e) {
             console.error('[Ledger] Falha ao confirmar compensação do Pix', mpPaymentId, e.message);
+        }
+
+        // a3) rede de segurança: garante vl_comissao do pedido (cardápio) e carimba a quitação do saldo abatido neste Pix
+        await sincronizarComissaoPedido(pedido.id_pedido, conn);
+        try {
+            await queryConn(
+                conn,
+                `UPDATE repasse_lancamento l
+                    INNER JOIN repasse_compensacao c ON c.id_lancamento = l.id_lancamento
+                    SET l.dt_quitacao = NOW()
+                  WHERE c.mp_payment_id = ? AND c.status = 'CONFIRMADO' AND l.status = 'QUITADO'`,
+                [String(mpPaymentId)]
+            );
+        } catch (e) {
+            console.error('[Ledger] Falha ao carimbar dt_quitacao do Pix', mpPaymentId, e.message);
         }
 
         // b) já existe notificação desse pedido?
