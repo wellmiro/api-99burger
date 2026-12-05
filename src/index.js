@@ -4724,6 +4724,9 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //   REPASSE_MOTOBOY_DESCONTO_PERCENTUAL=2   desconto (%) sobre o total das taxas de entrega (valor_bruto); 0 = sem desconto
 //   MP_CLIENT_ID / MP_CLIENT_SECRET         renovação do token OAuth da loja (usa estabelecimento.mp_refresh_token)
 //   MP_PAYOUT_NOTIFICATION_URL              notification_url enviada no Payout (opcional)
+//   MP_PAYOUT_PRIVATE_KEY                   chave privada PEM (RSA ou EC) para assinar o corpo do Payout (opcional).
+//                                           Só use se o MP continuar exigindo assinatura mesmo com X-Enforce-Signature: false.
+//                                           No Render pode colar o PEM com quebras reais ou com \n literais.
 // ===================================================================================
 const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
 
@@ -4876,16 +4879,42 @@ async function enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave }) {
         body.seller_configuration = { notification_info: { notification_url: process.env.MP_PAYOUT_NOTIFICATION_URL } };
     }
 
-    return axios.post('https://api.mercadopago.com/v1/transaction-intents/process', body, {
-        headers: {
-            'Authorization': `Bearer ${tokenMP}`,
-            'Content-Type': 'application/json',
-            'X-Idempotency-Key': `repasse_motoboy_${idRepasse}`, // mesmo repasse => mesma chave => MP não paga 2x
-            'X-Signature': 'true',
-            'X-Enforce-Signature': 'false'
-        },
+    // Serializa UMA vez: a assinatura (se houver) precisa bater byte a byte com o corpo enviado.
+    const corpo = JSON.stringify(body);
+
+    const headers = {
+        'Authorization': `Bearer ${tokenMP}`,
+        'Content-Type': 'application/json',
+        'X-Idempotency-Key': `repasse_motoboy_${idRepasse}`, // mesmo repasse => mesma chave => MP não paga 2x
+        'X-Enforce-Signature': 'false'
+    };
+
+    // Assinatura criptográfica REAL (opcional). Sem MP_PAYOUT_PRIVATE_KEY nenhum X-Signature é enviado
+    // (antes ia 'true', que o MP rejeitava como "Invalid signature").
+    const assinatura = assinarCorpoPayoutMP(corpo);
+    if (assinatura) {
+        headers['X-Signature'] = assinatura;
+        headers['X-Enforce-Signature'] = 'true';
+    }
+
+    return axios.post('https://api.mercadopago.com/v1/transaction-intents/process', corpo, {
+        headers,
         timeout: 30000
     });
+}
+
+// Assina o corpo do Payout com a chave privada de MP_PAYOUT_PRIVATE_KEY (RSA => RSA-SHA256, EC => ECDSA-SHA256).
+// Retorna a assinatura em base64, ou null se a variável não estiver definida.
+function assinarCorpoPayoutMP(corpo) {
+    const pem = process.env.MP_PAYOUT_PRIVATE_KEY;
+    if (!pem || !pem.trim()) return null;
+    try {
+        const chavePrivada = crypto.createPrivateKey(pem.replace(/\\n/g, '\n').trim());
+        return crypto.sign('sha256', Buffer.from(corpo, 'utf8'), chavePrivada).toString('base64');
+    } catch (e) {
+        // Erro de configuração local (chave inválida): nada foi enviado ao MP, então é falha definitiva e segura para repetir.
+        throw Object.assign(new Error(`MP_PAYOUT_PRIVATE_KEY inválida, não foi possível assinar o Payout: ${e.message}`), { definitivo: true });
+    }
 }
 
 // Estado final do repasse
