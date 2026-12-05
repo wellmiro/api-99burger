@@ -4588,7 +4588,7 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 
 
 // ===================================================================================
-// REPASSE AUTOMÁTICO AO MOTOBOY (100% de vl_entrega, Pix via Mercado Pago Payouts)
+// REPASSE AUTOMÁTICO AO MOTOBOY (vl_entrega menos desconto padrão de 2%, Pix via Mercado Pago Payouts)
 //
 // A cada 5 min a rotina olha cada estabelecimento ativo com mp_access_token da própria loja.
 // Só repassa DEPOIS do horario_fechamento (no fuso da loja) e antes da próxima abertura.
@@ -4600,10 +4600,21 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //   REPASSE_MOTOBOY_AUTO=false              desliga a rotina agendada (a rota manual continua funcionando)
 //   REPASSE_MOTOBOY_DATA_INICIO=YYYY-MM-DD  data de corte (padrão: 00:00 de ontem no fuso da loja)
 //   REPASSE_MOTOBOY_RETRY_MIN=60            espera (min) antes de tentar de novo um motoboy que falhou
+//   REPASSE_MOTOBOY_DESCONTO_PERCENTUAL=2   desconto (%) sobre o total das taxas de entrega (valor_bruto); 0 = sem desconto
 //   MP_CLIENT_ID / MP_CLIENT_SECRET         renovação do token OAuth da loja (usa estabelecimento.mp_refresh_token)
 //   MP_PAYOUT_NOTIFICATION_URL              notification_url enviada no Payout (opcional)
 // ===================================================================================
 const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
+
+// Desconto padrão sobre o total das taxas de entrega (valor_bruto) de cada repasse.
+// Padrão 2%; pode ser alterado no Render pela variável REPASSE_MOTOBOY_DESCONTO_PERCENTUAL, sem mexer no código.
+const REPASSE_MOTOBOY_DESCONTO_PERCENTUAL = Number(process.env.REPASSE_MOTOBOY_DESCONTO_PERCENTUAL ?? 2);
+// Proteção: valor inválido na variável (texto, negativo, acima de 100) nunca pode gerar pagamento errado.
+const REPASSE_MOTOBOY_DESCONTO_VALIDO = Number.isFinite(REPASSE_MOTOBOY_DESCONTO_PERCENTUAL)
+    && REPASSE_MOTOBOY_DESCONTO_PERCENTUAL >= 0 && REPASSE_MOTOBOY_DESCONTO_PERCENTUAL <= 100;
+if (!REPASSE_MOTOBOY_DESCONTO_VALIDO) {
+    console.error(`[RepasseMotoboy] REPASSE_MOTOBOY_DESCONTO_PERCENTUAL inválido ("${process.env.REPASSE_MOTOBOY_DESCONTO_PERCENTUAL}"): repasses automáticos serão BLOQUEADOS até corrigir (use um número entre 0 e 100).`);
+}
 const REPASSE_MOTOBOY_RETRY_MS = (Number(process.env.REPASSE_MOTOBOY_RETRY_MIN) > 0
     ? Number(process.env.REPASSE_MOTOBOY_RETRY_MIN) : 60) * 60 * 1000;
 
@@ -4804,9 +4815,17 @@ async function atribuirMotoboyUnicoAosPedidos(idEstabelecimento, dataCorte) {
 async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
     const { conn, liberar } = await obterConexaoTransacao();
     let idRepasse = null;
-    let totalCents = 0;
     let qtdPedidos = 0;
     let chave = null;
+    let valorBruto = 0;      // soma integral de vl_entrega dos pedidos elegíveis
+    let valorDesconto = 0;   // desconto percentual sobre o valorBruto
+    let valorLiquido = 0;    // valorBruto - valorDesconto (valor enviado no Pix)
+
+    // Config inválida: não paga nada (evita Pix com valor errado) e não marca pedido algum
+    if (!REPASSE_MOTOBOY_DESCONTO_VALIDO) {
+        liberar();
+        return { id_motorista: idMotorista, status: 'ERRO_INTERNO', erro: 'REPASSE_MOTOBOY_DESCONTO_PERCENTUAL inválido (use um número entre 0 e 100).' };
+    }
 
     try {
         await queryConn(conn, 'START TRANSACTION');
@@ -4836,10 +4855,12 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
             return { id_motorista: idMotorista, status: 'NADA_A_PAGAR' };
         }
 
-        totalCents = pedidos.reduce((s, p) => s + emCentavos(p.vl_entrega), 0);
+        const totalCents = pedidos.reduce((s, p) => s + emCentavos(p.vl_entrega), 0);
         qtdPedidos = pedidos.length;
-        const valor = deCentavos(totalCents);
-        if (valor <= 0) {
+        valorBruto = deCentavos(totalCents);
+        valorDesconto = Number((valorBruto * (REPASSE_MOTOBOY_DESCONTO_PERCENTUAL / 100)).toFixed(2));
+        valorLiquido = Number((valorBruto - valorDesconto).toFixed(2));
+        if (valorBruto <= 0 || valorLiquido <= 0) {
             await queryConn(conn, 'ROLLBACK');
             return { id_motorista: idMotorista, status: 'NADA_A_PAGAR' };
         }
@@ -4849,9 +4870,9 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         const dados = {
             id_estabelecimento: estab.id_estabelecimento,
             id_motorista: idMotorista,
-            valor_bruto: valor,
-            valor_desconto: 0.00,
-            valor_liquido: valor,
+            valor_bruto: valorBruto,
+            valor_desconto: valorDesconto,
+            valor_liquido: valorLiquido,
             status: 'PROCESSANDO'
         };
         if (cols.has('qtd_pedidos')) dados.qtd_pedidos = qtdPedidos;
@@ -4880,26 +4901,24 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         liberar();
     }
 
-    const valor = deCentavos(totalCents);
-
     // Sem chave Pix: não chama a API, devolve os pedidos para quando a chave for cadastrada
     if (!chave) {
         await marcarRepasseFalha(idRepasse, 'SEM_CHAVE_PIX', 'Motoboy sem chave Pix cadastrada.', true);
-        console.warn(`[RepasseMotoboy] Motorista ${idMotorista} sem chave Pix (R$ ${valor.toFixed(2)} pendentes)`);
-        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'SEM_CHAVE_PIX' };
+        console.warn(`[RepasseMotoboy] Motorista ${idMotorista} sem chave Pix (R$ ${valorLiquido.toFixed(2)} pendentes)`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'SEM_CHAVE_PIX' };
     }
 
     let tokenMP = estab.mp_access_token;
     try {
         let resp;
         try {
-            resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave });
+            resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor: valorLiquido, chave });
         } catch (e) {
             if (e.response && e.response.status === 401) {
                 const novo = await renovarTokenMercadoPago(estab.id_estabelecimento);
                 if (!novo) throw e;
                 tokenMP = novo;
-                resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave });
+                resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor: valorLiquido, chave });
             } else {
                 throw e;
             }
@@ -4912,12 +4931,12 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         if (['failed', 'rejected', 'cancelled', 'canceled', 'refused', 'denied'].includes(statusMP)) {
             const msg = `Transferência recusada pelo Mercado Pago (status ${statusMP}): ${JSON.stringify(dados).slice(0, 400)}`;
             await marcarRepasseFalha(idRepasse, 'ERRO', msg, true);
-            return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'ERRO', erro: msg };
+            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg };
         }
 
         await marcarRepassePago(idRepasse, dados.id || (dados.transaction && dados.transaction.id));
-        console.log(`[RepasseMotoboy] PAGO: estab ${estab.id_estabelecimento} -> motorista ${idMotorista} R$ ${valor.toFixed(2)} (${qtdPedidos} pedido(s), repasse ${idRepasse})`);
-        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, pedidos: qtdPedidos, status: 'PAGO', mp_transfer_id: dados.id || null };
+        console.log(`[RepasseMotoboy] PAGO: estab ${estab.id_estabelecimento} -> motorista ${idMotorista} bruto R$ ${valorBruto.toFixed(2)} - desconto R$ ${valorDesconto.toFixed(2)} (${REPASSE_MOTOBOY_DESCONTO_PERCENTUAL}%) = líquido R$ ${valorLiquido.toFixed(2)} (${qtdPedidos} pedido(s), repasse ${idRepasse})`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, pedidos: qtdPedidos, status: 'PAGO', mp_transfer_id: dados.id || null };
     } catch (e) {
         const msg = e.definitivo ? e.message : mensagemErroMP(e);
         // Sem resposta (timeout/queda de rede) ou 5xx: o Pix PODE ter saído. Não solta os pedidos
@@ -4933,7 +4952,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
             console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
         }
         console.error(`[RepasseMotoboy] ERRO no repasse ${idRepasse}: ${msg}`);
-        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'ERRO', erro: msg, pedidos_liberados: !incerto };
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg, pedidos_liberados: !incerto };
     }
 }
 
