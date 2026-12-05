@@ -2541,6 +2541,9 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
 
         const idPedido = result.insertId;
 
+        // Entrega: vincula o motoboy (payload ou primeiro online) para o repasse automático
+        await vincularMotoboyAoPedido(idPedido, idEstab, p.vl_entrega, p.local_consumo, p.id_motorista);
+
         // 1. Grava os itens do pedido
         if (Array.isArray(p.itens) && p.itens.length > 0) {
             const itens = p.itens.map(i => [
@@ -2747,6 +2750,9 @@ app.post('/pedidos/publico', async (req, res) => {
         });
 
         const idPedido = result.insertId;
+
+        // Entrega: vincula o motoboy (payload ou primeiro online) para o repasse automático
+        await vincularMotoboyAoPedido(idPedido, id_estabelecimento, p.vl_entrega, p.local_consumo || 'DELIVERY', p.id_motorista);
 
         // 4. Itens
         if (p.itens && p.itens.length > 0) {
@@ -3328,9 +3334,60 @@ function executeQuery(sql, params = []) {
 }
 
 // ===================================================================================
+// VÍNCULO AUTOMÁTICO DO MOTOBOY NO PEDIDO (Cardápio Digital + Balcão/PDV)
+// Pedido com entrega (vl_entrega > 0 ou local_consumo ENTREGA/DELIVERY) grava pedido.id_motorista:
+//   1) o id_motorista enviado no payload (só se pertencer ao mesmo estabelecimento);
+//   2) senão, o primeiro motoboy 'online' do estabelecimento.
+// Nunca derruba a criação do pedido: se falhar, só loga.
+// ===================================================================================
+function pedidoTemEntrega(vlEntrega, localConsumo) {
+    const local = String(localConsumo || '').trim().toUpperCase();
+    return Number(vlEntrega) > 0 || local === 'ENTREGA' || local === 'DELIVERY';
+}
+
+async function vincularMotoboyAoPedido(idPedido, idEstabelecimento, vlEntrega, localConsumo, idMotoristaPayload = null) {
+    try {
+        if (!pedidoTemEntrega(vlEntrega, localConsumo)) return null;
+
+        let idMotorista = null;
+
+        const idPayload = Number(idMotoristaPayload);
+        if (Number.isInteger(idPayload) && idPayload > 0) {
+            const m = await executeQuery(
+                'SELECT id_motorista FROM motorista WHERE id_motorista = ? AND id_estabelecimento = ? LIMIT 1',
+                [idPayload, idEstabelecimento]
+            );
+            if (m.length) idMotorista = m[0].id_motorista;
+        }
+
+        if (!idMotorista) {
+            const online = await executeQuery(
+                `SELECT id_motorista FROM motorista
+                  WHERE id_estabelecimento = ? AND status_trabalho = 'online'
+                  ORDER BY id_motorista ASC LIMIT 1`,
+                [idEstabelecimento]
+            );
+            if (online.length) idMotorista = online[0].id_motorista;
+        }
+
+        if (!idMotorista) return null;
+
+        await executeQuery(
+            'UPDATE pedido SET id_motorista = ? WHERE id_pedido = ? AND id_estabelecimento = ?',
+            [idMotorista, idPedido, idEstabelecimento]
+        );
+        return idMotorista;
+    } catch (e) {
+        console.error(`[Motoboy] Falha ao vincular motoboy ao pedido ${idPedido}:`, e.message);
+        return null;
+    }
+}
+
+
+// ===================================================================================
 // TAXA DA PLATAFORMA 99BURGER + LEDGER DE REPASSE (conta corrente de compensação)
 //
-// Pix online : application_fee = comissão + taxa do motoboy (+ saldo devedor antigo, se houver)
+// Pix online : application_fee = comissão (+ taxa do motoboy só se SPLIT_INCLUI_TAXA_MOTOBOY=true) (+ saldo devedor antigo, se houver)
 // Dinheiro/Cartão no CARDÁPIO DIGITAL (session_id preenchido): SOMENTE quando o pedido é finalizado
 //   ('F') grava um DÉBITO em repasse_lancamento (idempotente por id_pedido). Pedidos do balcão/PDV
 //   (session_id nulo ou vazio) NUNCA geram débito. Cancelado ('C') => cancela o débito ainda em aberto.
@@ -3339,7 +3396,7 @@ function executeQuery(sql, params = []) {
 //
 // Variáveis de ambiente (todas opcionais):
 //   COMISSAO_LIMITE_FAIXA=10           pedidos até esse valor pagam 1%, acima pagam 2%
-//   SPLIT_INCLUI_TAXA_MOTOBOY=true     inclui a taxa de entrega no application_fee
+//   SPLIT_INCLUI_TAXA_MOTOBOY=true     inclui a taxa de entrega no application_fee (padrão: false)
 //   REPASSE_TETO_PERCENTUAL=95         teto (% do Pix) do application_fee total (taxa do pedido + abatimento)
 //   REPASSE_MINIMO_LOJISTA=1           valor mínimo (R$) que sempre sobra para o lojista no Pix
 //   PIX_EXPIRA_MINUTOS=60              validade do QR Code (0 = padrão do Mercado Pago)
@@ -3347,7 +3404,9 @@ function executeQuery(sql, params = []) {
 const crypto = require('crypto');
 
 const LIMITE_FAIXA_COMISSAO = Number(process.env.COMISSAO_LIMITE_FAIXA || 10);
-const SPLIT_INCLUI_TAXA_MOTOBOY = String(process.env.SPLIT_INCLUI_TAXA_MOTOBOY || 'true').toLowerCase() !== 'false';
+// Padrão FALSE: a taxa de entrega cai na hora na conta MP da loja (que paga o motoboy no repasse das 03:50).
+// Só inclui a taxa de entrega no application_fee se SPLIT_INCLUI_TAXA_MOTOBOY=true. Vale p/ /pix/gerar e registrarDebitoRepasse.
+const SPLIT_INCLUI_TAXA_MOTOBOY = process.env.SPLIT_INCLUI_TAXA_MOTOBOY === "true";
 const TETO_ABATIMENTO_PERCENTUAL = (() => {
     const n = Number(process.env.REPASSE_TETO_PERCENTUAL);
     return Number.isFinite(n) && n > 0 && n <= 100 ? n : 95;
@@ -4527,6 +4586,467 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 });
 
 
+
+// ===================================================================================
+// REPASSE AUTOMÁTICO AO MOTOBOY (100% de vl_entrega, Pix via Mercado Pago Payouts)
+//
+// A cada 5 min a rotina olha cada estabelecimento ativo com mp_access_token da própria loja.
+// Só repassa DEPOIS do horario_fechamento (no fuso da loja) e antes da próxima abertura.
+// Pedidos elegíveis: status 'F', vl_entrega > 0, id_repasse_motoboy IS NULL, dt_pedido >= data de corte.
+// Agrupa por id_motorista, grava motoboy_repasse 'PROCESSANDO' + marca os pedidos numa transação
+// ANTES de chamar a API externa (impede pagamento duplicado).
+//
+// Variáveis de ambiente (todas opcionais):
+//   REPASSE_MOTOBOY_AUTO=false              desliga a rotina agendada (a rota manual continua funcionando)
+//   REPASSE_MOTOBOY_DATA_INICIO=YYYY-MM-DD  data de corte (padrão: 00:00 de ontem no fuso da loja)
+//   REPASSE_MOTOBOY_RETRY_MIN=60            espera (min) antes de tentar de novo um motoboy que falhou
+//   MP_CLIENT_ID / MP_CLIENT_SECRET         renovação do token OAuth da loja (usa estabelecimento.mp_refresh_token)
+//   MP_PAYOUT_NOTIFICATION_URL              notification_url enviada no Payout (opcional)
+// ===================================================================================
+const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
+const REPASSE_MOTOBOY_RETRY_MS = (Number(process.env.REPASSE_MOTOBOY_RETRY_MIN) > 0
+    ? Number(process.env.REPASSE_MOTOBOY_RETRY_MIN) : 60) * 60 * 1000;
+
+let repasseMotoboyEmExecucao = false;            // trava anti-sobreposição
+const repasseMotoboyUltimaFalha = new Map();      // "idEstab:idMotorista" -> timestamp (evita martelar a API a cada 5 min)
+const cacheColunas = new Map();
+
+async function obterColunas(tabela) {
+    if (cacheColunas.has(tabela)) return cacheColunas.get(tabela);
+    const rows = await executeQuery(`SHOW COLUMNS FROM \`${tabela}\``);
+    const set = new Set(rows.map(r => r.Field));
+    cacheColunas.set(tabela, set);
+    return set;
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function formatarDataUTC(d) { return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`; }
+
+// "Agora" no fuso da loja (fuso_horario_cidade, padrão -3). Usa os getters UTC do Date deslocado.
+function agoraNoFuso(fuso) {
+    const f = Number(fuso);
+    const offset = Number.isFinite(f) ? f : -3;
+    const d = new Date(Date.now() + offset * 3600000);
+    const ontem = new Date(d.getTime() - 86400000);
+    return {
+        data: formatarDataUTC(d),
+        ontem: formatarDataUTC(ontem),
+        hora: `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`
+    };
+}
+
+function normalizarHora(t) {
+    const s = String(t || '').trim();
+    const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return null;
+    return `${pad2(m[1])}:${m[2]}:${m[3] || '00'}`;
+}
+
+// true se "agora" está depois do fechamento e antes da próxima abertura.
+// Turno que cruza a meia-noite (ex.: abre 12:00, fecha 03:50): janela = [03:50, 12:00).
+function dentroDaJanelaDeRepasse(horaAtual, abertura, fechamento) {
+    const fecha = normalizarHora(fechamento);
+    if (!fecha) return false;
+    const abre = normalizarHora(abertura);
+    if (abre && abre > fecha) return horaAtual >= fecha && horaAtual < abre;
+    return horaAtual >= fecha;
+}
+
+function cpfValido(s) {
+    if (!/^\d{11}$/.test(s) || /^(\d)\1{10}$/.test(s)) return false;
+    const calc = (n) => {
+        let soma = 0;
+        for (let i = 0; i < n; i++) soma += Number(s[i]) * (n + 1 - i);
+        const r = (soma * 10) % 11;
+        return r === 10 ? 0 : r;
+    };
+    return calc(9) === Number(s[9]) && calc(10) === Number(s[10]);
+}
+
+// Descobre o tipo da chave Pix aceito pelo Payouts: EMAIL, PHONE, CPF, CNPJ.
+function classificarChavePix(chave) {
+    const bruta = String(chave || '').trim();
+    if (!bruta) return null;
+    if (bruta.includes('@')) return { type: 'EMAIL', value: bruta.toLowerCase() };
+
+    const digitos = bruta.replace(/\D/g, '');
+    if (bruta.startsWith('+') && digitos.length >= 12) return { type: 'PHONE', value: `+${digitos}` };
+    if (digitos.length === 14) return { type: 'CNPJ', value: digitos, doc: digitos };
+    if (digitos.length === 11) {
+        if (cpfValido(digitos)) return { type: 'CPF', value: digitos, doc: digitos };
+        return { type: 'PHONE', value: `+55${digitos}` };
+    }
+    if (digitos.length === 10) return { type: 'PHONE', value: `+55${digitos}` };
+    if ((digitos.length === 12 || digitos.length === 13) && digitos.startsWith('55')) return { type: 'PHONE', value: `+${digitos}` };
+    return null;
+}
+
+// Renova o access_token OAuth da loja (se houver mp_refresh_token + credenciais da aplicação).
+async function renovarTokenMercadoPago(idEstabelecimento) {
+    try {
+        if (!process.env.MP_CLIENT_ID || !process.env.MP_CLIENT_SECRET) return null;
+        const cols = await obterColunas('estabelecimento');
+        if (!cols.has('mp_refresh_token')) return null;
+
+        const rows = await executeQuery(
+            'SELECT mp_refresh_token FROM estabelecimento WHERE id_estabelecimento = ?', [idEstabelecimento]);
+        const refresh = rows[0] && rows[0].mp_refresh_token;
+        if (!refresh) return null;
+
+        const r = await axios.post('https://api.mercadopago.com/oauth/token', {
+            client_id: process.env.MP_CLIENT_ID,
+            client_secret: process.env.MP_CLIENT_SECRET,
+            grant_type: 'refresh_token',
+            refresh_token: refresh
+        }, { headers: { 'Content-Type': 'application/json' }, timeout: 20000 });
+
+        const novo = r.data && r.data.access_token;
+        if (!novo) return null;
+        await executeQuery(
+            'UPDATE estabelecimento SET mp_access_token = ?, mp_refresh_token = ? WHERE id_estabelecimento = ?',
+            [novo, r.data.refresh_token || refresh, idEstabelecimento]
+        );
+        console.log(`[RepasseMotoboy] Token MP renovado (estab ${idEstabelecimento})`);
+        return novo;
+    } catch (e) {
+        console.error(`[RepasseMotoboy] Falha ao renovar token MP (estab ${idEstabelecimento}):`, e.response ? JSON.stringify(e.response.data) : e.message);
+        return null;
+    }
+}
+
+function mensagemErroMP(e) {
+    if (e.response) {
+        const d = e.response.data;
+        const detalhe = typeof d === 'string' ? d : JSON.stringify(d);
+        return `HTTP ${e.response.status}: ${detalhe}`.slice(0, 500);
+    }
+    return String(e.message || e).slice(0, 500);
+}
+
+// Envia o Pix (Payouts) da conta MP da loja para a chave do motoboy.
+async function enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave }) {
+    const k = classificarChavePix(chave);
+    if (!k) throw Object.assign(new Error('Formato de chave Pix não suportado pelo Payouts (use CPF, CNPJ, e-mail ou telefone).'), { definitivo: true });
+
+    const conta = { type: 'current', amount: valor, chave: { type: k.type, value: k.value } };
+    if (k.doc) conta.owner = { identification: { type: k.type, number: k.doc } };
+
+    const body = {
+        external_reference: `repasse_motoboy_${idRepasse}`,
+        point_of_interaction: { type: 'PSP_TRANSFER' },
+        transaction: {
+            from: { accounts: [{ amount: valor }] },
+            to: { accounts: [conta] },
+            total_amount: valor
+        }
+    };
+    if (process.env.MP_PAYOUT_NOTIFICATION_URL) {
+        body.seller_configuration = { notification_info: { notification_url: process.env.MP_PAYOUT_NOTIFICATION_URL } };
+    }
+
+    return axios.post('https://api.mercadopago.com/v1/transaction-intents/process', body, {
+        headers: {
+            'Authorization': `Bearer ${tokenMP}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `repasse_motoboy_${idRepasse}`, // mesmo repasse => mesma chave => MP não paga 2x
+            'X-Signature': 'true',
+            'X-Enforce-Signature': 'false'
+        },
+        timeout: 30000
+    });
+}
+
+// Estado final do repasse
+async function marcarRepassePago(idRepasse, transferId) {
+    await executeQuery(
+        `UPDATE motoboy_repasse SET status = 'PAGO', mp_transfer_id = ?, pago_em = NOW(), erro_mensagem = NULL WHERE id_repasse = ?`,
+        [transferId ? String(transferId) : null, idRepasse]
+    );
+}
+
+// liberarPedidos = true devolve os pedidos para nova tentativa; false mantém vinculados (resultado incerto).
+async function marcarRepasseFalha(idRepasse, status, mensagem, liberarPedidos) {
+    await executeQuery(
+        'UPDATE motoboy_repasse SET status = ?, erro_mensagem = ? WHERE id_repasse = ?',
+        [status, String(mensagem).slice(0, 500), idRepasse]
+    );
+    if (liberarPedidos) {
+        await executeQuery('UPDATE pedido SET id_repasse_motoboy = NULL WHERE id_repasse_motoboy = ?', [idRepasse]);
+    }
+}
+
+// Define o motoboy dos pedidos elegíveis que ficaram sem id_motorista:
+// só se a loja tiver exatamente 1 motoboy online (ou, na falta, exatamente 1 cadastrado).
+async function atribuirMotoboyUnicoAosPedidos(idEstabelecimento, dataCorte) {
+    let unico = null;
+    const online = await executeQuery(
+        `SELECT id_motorista FROM motorista WHERE id_estabelecimento = ? AND status_trabalho = 'online'`,
+        [idEstabelecimento]
+    );
+    if (online.length === 1) {
+        unico = online[0].id_motorista;
+    } else if (online.length === 0) {
+        const todos = await executeQuery('SELECT id_motorista FROM motorista WHERE id_estabelecimento = ?', [idEstabelecimento]);
+        if (todos.length === 1) unico = todos[0].id_motorista;
+    }
+    if (!unico) return 0;
+
+    const r = await executeQuery(
+        `UPDATE pedido SET id_motorista = ?
+          WHERE id_estabelecimento = ? AND status = 'F' AND vl_entrega > 0
+            AND id_repasse_motoboy IS NULL AND id_motorista IS NULL AND dt_pedido >= ?`,
+        [unico, idEstabelecimento, dataCorte]
+    );
+    return r.affectedRows || 0;
+}
+
+// Paga UM motoboy de UMA loja. Retorna um resumo (nunca lança por falha de negócio).
+async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
+    const { conn, liberar } = await obterConexaoTransacao();
+    let idRepasse = null;
+    let totalCents = 0;
+    let qtdPedidos = 0;
+    let chave = null;
+
+    try {
+        await queryConn(conn, 'START TRANSACTION');
+
+        const mot = await queryConn(
+            conn,
+            'SELECT id_motorista, chave_pix FROM motorista WHERE id_motorista = ? AND id_estabelecimento = ? LIMIT 1',
+            [idMotorista, estab.id_estabelecimento]
+        );
+        if (!mot.length) {
+            await queryConn(conn, 'ROLLBACK');
+            return { id_motorista: idMotorista, status: 'IGNORADO', motivo: 'motorista_nao_pertence_a_loja' };
+        }
+        chave = String(mot[0].chave_pix || '').trim();
+
+        // Trava as linhas elegíveis: outra execução simultânea espera e depois não enxerga mais esses pedidos
+        const pedidos = await queryConn(
+            conn,
+            `SELECT id_pedido, vl_entrega FROM pedido
+              WHERE id_estabelecimento = ? AND id_motorista = ? AND status = 'F'
+                AND vl_entrega > 0 AND id_repasse_motoboy IS NULL AND dt_pedido >= ?
+              FOR UPDATE`,
+            [estab.id_estabelecimento, idMotorista, dataCorte]
+        );
+        if (!pedidos.length) {
+            await queryConn(conn, 'ROLLBACK');
+            return { id_motorista: idMotorista, status: 'NADA_A_PAGAR' };
+        }
+
+        totalCents = pedidos.reduce((s, p) => s + emCentavos(p.vl_entrega), 0);
+        qtdPedidos = pedidos.length;
+        const valor = deCentavos(totalCents);
+        if (valor <= 0) {
+            await queryConn(conn, 'ROLLBACK');
+            return { id_motorista: idMotorista, status: 'NADA_A_PAGAR' };
+        }
+
+        // Só preenche colunas que existem na tabela (qtd_pedidos / chave_pix são opcionais)
+        const cols = await obterColunas('motoboy_repasse');
+        const dados = {
+            id_estabelecimento: estab.id_estabelecimento,
+            id_motorista: idMotorista,
+            valor_bruto: valor,
+            valor_desconto: 0.00,
+            valor_liquido: valor,
+            status: 'PROCESSANDO'
+        };
+        if (cols.has('qtd_pedidos')) dados.qtd_pedidos = qtdPedidos;
+        if (cols.has('chave_pix')) dados.chave_pix = chave || null;
+        const campos = Object.keys(dados).filter(c => cols.has(c));
+
+        const ins = await queryConn(
+            conn,
+            `INSERT INTO motoboy_repasse (${campos.map(c => `\`${c}\``).join(', ')}) VALUES (${campos.map(() => '?').join(', ')})`,
+            campos.map(c => dados[c])
+        );
+        idRepasse = ins.insertId;
+
+        await queryConn(
+            conn,
+            'UPDATE pedido SET id_repasse_motoboy = ? WHERE id_pedido IN (?)',
+            [idRepasse, pedidos.map(p => p.id_pedido)]
+        );
+
+        await queryConn(conn, 'COMMIT');
+    } catch (e) {
+        try { await queryConn(conn, 'ROLLBACK'); } catch (_) { /* conexão já fechada */ }
+        console.error(`[RepasseMotoboy] Erro ao preparar repasse (estab ${estab.id_estabelecimento}, motorista ${idMotorista}):`, e.message);
+        return { id_motorista: idMotorista, status: 'ERRO_INTERNO', erro: e.message };
+    } finally {
+        liberar();
+    }
+
+    const valor = deCentavos(totalCents);
+
+    // Sem chave Pix: não chama a API, devolve os pedidos para quando a chave for cadastrada
+    if (!chave) {
+        await marcarRepasseFalha(idRepasse, 'SEM_CHAVE_PIX', 'Motoboy sem chave Pix cadastrada.', true);
+        console.warn(`[RepasseMotoboy] Motorista ${idMotorista} sem chave Pix (R$ ${valor.toFixed(2)} pendentes)`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'SEM_CHAVE_PIX' };
+    }
+
+    let tokenMP = estab.mp_access_token;
+    try {
+        let resp;
+        try {
+            resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave });
+        } catch (e) {
+            if (e.response && e.response.status === 401) {
+                const novo = await renovarTokenMercadoPago(estab.id_estabelecimento);
+                if (!novo) throw e;
+                tokenMP = novo;
+                resp = await enviarPixMotoboyMP(tokenMP, { idRepasse, valor, chave });
+            } else {
+                throw e;
+            }
+        }
+
+        const dados = resp.data || {};
+        const statusMP = String(
+            (dados.transaction && dados.transaction.status) || dados.status || ''
+        ).toLowerCase();
+        if (['failed', 'rejected', 'cancelled', 'canceled', 'refused', 'denied'].includes(statusMP)) {
+            const msg = `Transferência recusada pelo Mercado Pago (status ${statusMP}): ${JSON.stringify(dados).slice(0, 400)}`;
+            await marcarRepasseFalha(idRepasse, 'ERRO', msg, true);
+            return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'ERRO', erro: msg };
+        }
+
+        await marcarRepassePago(idRepasse, dados.id || (dados.transaction && dados.transaction.id));
+        console.log(`[RepasseMotoboy] PAGO: estab ${estab.id_estabelecimento} -> motorista ${idMotorista} R$ ${valor.toFixed(2)} (${qtdPedidos} pedido(s), repasse ${idRepasse})`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, pedidos: qtdPedidos, status: 'PAGO', mp_transfer_id: dados.id || null };
+    } catch (e) {
+        const msg = e.definitivo ? e.message : mensagemErroMP(e);
+        // Sem resposta (timeout/queda de rede) ou 5xx: o Pix PODE ter saído. Não solta os pedidos
+        // (evita pagar em dobro numa nova tentativa); fica ERRO para conferência manual.
+        const incerto = !e.definitivo && (!e.response || e.response.status >= 500);
+        try {
+            await marcarRepasseFalha(
+                idRepasse, 'ERRO',
+                incerto ? `CONFERIR NO MERCADO PAGO ANTES DE REPETIR (resultado incerto) - ${msg}` : msg,
+                !incerto
+            );
+        } catch (e2) {
+            console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
+        }
+        console.error(`[RepasseMotoboy] ERRO no repasse ${idRepasse}: ${msg}`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor, status: 'ERRO', erro: msg, pedidos_liberados: !incerto };
+    }
+}
+
+// Processa as lojas elegíveis.
+//   idEstabelecimento : limita a uma loja (rota manual)
+//   forcar            : ignora janela de horário e espera de nova tentativa (rota manual)
+//   dataInicio        : 'YYYY-MM-DD' de corte (senão: env, senão 00:00 de ontem no fuso da loja)
+async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = false, dataInicio = null } = {}) {
+    const params = [];
+    let filtro = '';
+    if (idEstabelecimento) { filtro = 'AND id_estabelecimento = ?'; params.push(idEstabelecimento); }
+
+    const lojas = await executeQuery(
+        `SELECT id_estabelecimento, horario_abertura, horario_fechamento, fuso_horario_cidade, mp_access_token
+           FROM estabelecimento
+          WHERE status = 1 AND mp_access_token IS NOT NULL AND mp_access_token <> '' ${filtro}`,
+        params
+    );
+
+    const resultado = [];
+    for (const loja of lojas) {
+        const rLoja = { id_estabelecimento: loja.id_estabelecimento, repasses: [] };
+        try {
+            // Token igual ao da plataforma = loja sem conta própria vinculada: nunca paga com o dinheiro da plataforma
+            if (loja.mp_access_token === process.env.MP_ACCESS_TOKEN) {
+                rLoja.pulado = 'loja_sem_conta_mercado_pago_propria';
+                resultado.push(rLoja);
+                continue;
+            }
+
+            const agora = agoraNoFuso(loja.fuso_horario_cidade);
+            if (!forcar && !dentroDaJanelaDeRepasse(agora.hora, loja.horario_abertura, loja.horario_fechamento)) {
+                rLoja.pulado = 'fora_da_janela_pos_fechamento';
+                resultado.push(rLoja);
+                continue;
+            }
+
+            const corteEnv = /^\d{4}-\d{2}-\d{2}$/.test(String(process.env.REPASSE_MOTOBOY_DATA_INICIO || ''))
+                ? process.env.REPASSE_MOTOBOY_DATA_INICIO : null;
+            const corteManual = /^\d{4}-\d{2}-\d{2}$/.test(String(dataInicio || '')) ? dataInicio : null;
+            const dataCorte = `${corteManual || corteEnv || agora.ontem} 00:00:00`;
+
+            await atribuirMotoboyUnicoAosPedidos(loja.id_estabelecimento, dataCorte);
+
+            const grupos = await executeQuery(
+                `SELECT id_motorista FROM pedido
+                  WHERE id_estabelecimento = ? AND status = 'F' AND vl_entrega > 0
+                    AND id_repasse_motoboy IS NULL AND id_motorista IS NOT NULL AND dt_pedido >= ?
+                  GROUP BY id_motorista`,
+                [loja.id_estabelecimento, dataCorte]
+            );
+
+            for (const g of grupos) {
+                const chaveFalha = `${loja.id_estabelecimento}:${g.id_motorista}`;
+                const ultima = repasseMotoboyUltimaFalha.get(chaveFalha);
+                if (!forcar && ultima && Date.now() - ultima < REPASSE_MOTOBOY_RETRY_MS) {
+                    rLoja.repasses.push({ id_motorista: g.id_motorista, status: 'AGUARDANDO_NOVA_TENTATIVA' });
+                    continue;
+                }
+
+                const r = await repassarParaMotoboy(loja, g.id_motorista, dataCorte);
+                if (['ERRO', 'SEM_CHAVE_PIX', 'ERRO_INTERNO'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
+                else repasseMotoboyUltimaFalha.delete(chaveFalha);
+                rLoja.repasses.push(r);
+            }
+        } catch (e) {
+            console.error(`[RepasseMotoboy] Erro na loja ${loja.id_estabelecimento}:`, e.message);
+            rLoja.erro = e.message;
+        }
+        resultado.push(rLoja);
+    }
+    return resultado;
+}
+
+// Rotina agendada (5 em 5 min) com trava anti-sobreposição
+async function rodarRotinaRepasseMotoboy() {
+    if (repasseMotoboyEmExecucao) return;
+    repasseMotoboyEmExecucao = true;
+    try {
+        await processarRepassesMotoboy({ forcar: false });
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro na rotina agendada:', e.message);
+    } finally {
+        repasseMotoboyEmExecucao = false;
+    }
+}
+
+if (String(process.env.REPASSE_MOTOBOY_AUTO || 'true').toLowerCase() !== 'false') {
+    setInterval(rodarRotinaRepasseMotoboy, REPASSE_MOTOBOY_INTERVALO_MS);
+    console.log('[RepasseMotoboy] Rotina agendada a cada 5 minutos.');
+}
+
+// Dispara/testa o fechamento manualmente (só da loja do usuário logado; ignora janela de horário e espera)
+// Body opcional: { "data_inicio": "YYYY-MM-DD" }
+app.post('/motoboys/processar-repasses', token.ValidateJWT, async (req, res) => {
+    if (repasseMotoboyEmExecucao) {
+        return res.status(409).json({ error: 'Já existe um processamento de repasses em andamento. Tente novamente em instantes.' });
+    }
+    repasseMotoboyEmExecucao = true;
+    try {
+        const resultado = await processarRepassesMotoboy({
+            idEstabelecimento: req.id_estabelecimento,
+            forcar: true,
+            dataInicio: (req.body && req.body.data_inicio) || null
+        });
+        return res.status(200).json({ message: 'Processamento concluído.', resultado });
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro na rota manual:', e);
+        return res.status(500).json({ error: e.message });
+    } finally {
+        repasseMotoboyEmExecucao = false;
+    }
+});
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
