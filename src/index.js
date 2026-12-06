@@ -6125,6 +6125,92 @@ app.get("/motoboy/meus-repasses", token.ValidateJWT, async (req, res) => {
     }
 });
 
+// ===================================================================================
+// ROTAS DO MAPA DO MOTOBOY (OSRM)
+// Devolve até 3 opções de ordem de visita para as entregas em andamento:
+//   rapida  -> menor tempo total (OSRM /trip)
+//   pedidos -> quem pediu primeiro é entregue primeiro
+//   perto   -> sempre vai ao destino mais próximo (vizinho mais próximo)
+// Opções com a mesma ordem de outra já listada são descartadas.
+// Campos antigos (geometry, distancia_km, duracao_min) continuam = opção "rapida".
+// OSRM_BASE_URL (opcional) permite apontar para um OSRM próprio em vez do servidor público.
+// ===================================================================================
+const OSRM_BASE = process.env.OSRM_BASE_URL || "https://router.project-osrm.org";
+const rotaMapaCache = new Map();               // chave -> { ts, payload }
+const ROTA_MAPA_TTL_MS = 60 * 1000;            // a tela atualiza a cada 30 s; evita martelar o OSRM público
+
+const ROTA_OPCOES = [
+  { id: "rapida",  titulo: "Mais rápida",       descricao: "Menor tempo total de viagem" },
+  { id: "pedidos", titulo: "Ordem dos pedidos", descricao: "Quem pediu primeiro é entregue primeiro" },
+  { id: "perto",   titulo: "Mais perto primeiro", descricao: "Sempre segue para o destino mais próximo" },
+];
+
+async function osrmRota(pontos) {
+  const coords = pontos.map((p) => `${p.lng},${p.lat}`).join(";");
+  const { data } = await axios.get(`${OSRM_BASE}/route/v1/driving/${coords}`, {
+    params: { overview: "full", geometries: "geojson" },
+    timeout: 12000,
+  });
+  if (!data.routes || data.routes.length === 0) return null;
+  const r = data.routes[0];
+  return { geometry: r.geometry, distance: r.distance, duration: r.duration, legs: r.legs || [] };
+}
+
+// Ordem de menor tempo: ponto 0 (loja) fixo no início, fim livre. Retorna índices de `pins`.
+async function osrmOrdemRapida(loja, pins) {
+  if (pins.length < 2) return pins.map((_, i) => i);
+  const coords = [loja, ...pins].map((p) => `${p.lng},${p.lat}`).join(";");
+  const { data } = await axios.get(`${OSRM_BASE}/trip/v1/driving/${coords}`, {
+    params: { source: "first", roundtrip: "false", overview: "false" },
+    timeout: 12000,
+  });
+  if (data.code !== "Ok" || !Array.isArray(data.waypoints) || data.waypoints.length !== pins.length + 1) return null;
+  return pins
+    .map((_, i) => ({ i, pos: data.waypoints[i + 1].waypoint_index }))
+    .sort((a, b) => a.pos - b.pos)
+    .map((x) => x.i);
+}
+
+// Matriz de duração (segundos) entre [loja, ...pins]; cai para distância em linha reta se o OSRM falhar.
+async function matrizDuracao(loja, pins) {
+  const pontos = [loja, ...pins];
+  try {
+    const coords = pontos.map((p) => `${p.lng},${p.lat}`).join(";");
+    const { data } = await axios.get(`${OSRM_BASE}/table/v1/driving/${coords}`, {
+      params: { annotations: "duration" },
+      timeout: 12000,
+    });
+    if (data.code === "Ok" && Array.isArray(data.durations)) return data.durations;
+  } catch (e) {
+    console.warn("[rota-mapa] OSRM /table falhou, usando linha reta:", e.message);
+  }
+  return pontos.map((a) => pontos.map((b) => haversineMetros(a.lat, a.lng, b.lat, b.lng)));
+}
+
+// Vizinho mais próximo a partir da loja (índice 0 da matriz). Retorna índices de `pins`.
+function ordemMaisPerto(matriz) {
+  const n = matriz.length;
+  const visitado = new Set([0]);
+  const ordem = [];
+  let atual = 0;
+  while (ordem.length < n - 1) {
+    let melhor = -1;
+    let menor = Infinity;
+    for (let j = 1; j < n; j++) {
+      if (visitado.has(j)) continue;
+      const d = matriz[atual][j];
+      if (d != null && d < menor) { menor = d; melhor = j; }
+    }
+    if (melhor === -1) {
+      for (let j = 1; j < n; j++) if (!visitado.has(j)) { melhor = j; break; }
+    }
+    visitado.add(melhor);
+    ordem.push(melhor - 1);
+    atual = melhor;
+  }
+  return ordem;
+}
+
 app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
   try {
     const mot = await getMotoristaDoToken(req);
@@ -6138,6 +6224,8 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
     if (!estab || !estab.latitude || !estab.longitude) {
       return res.status(400).json({ error: "Coordenadas do estabelecimento não configuradas." });
     }
+    const loja = { lat: Number(estab.latitude), lng: Number(estab.longitude) };
+    const estabelecimento = { nome: estab.nome, latitude: loja.lat, longitude: loja.lng };
 
     const entregas = await executeQuery(
       `SELECT id_pedido, nome_cliente, endereco_entrega, rota, status
@@ -6150,61 +6238,119 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
     );
 
     const pins = [];
+    const semLocalizacao = [];
     for (const e of entregas) {
       let coords = coordsDaRota(e.rota);
       if (!coords) coords = await geocodificarEndereco(e.endereco_entrega);
-      if (coords) {
+      if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
         pins.push({
           id_pedido: e.id_pedido,
           nome_cliente: e.nome_cliente,
           endereco: e.endereco_entrega,
+          status: e.status,
           latitude: coords.lat,
           longitude: coords.lng,
         });
+      } else {
+        semLocalizacao.push({ id_pedido: e.id_pedido, endereco: e.endereco_entrega });
       }
     }
 
     if (pins.length === 0) {
       return res.status(200).json({
-        estabelecimento: {
-          nome: estab.nome,
-          latitude: Number(estab.latitude),
-          longitude: Number(estab.longitude),
-        },
+        estabelecimento,
         pins: [],
+        sem_localizacao: semLocalizacao,
+        rotas: [],
         geometry: { type: "LineString", coordinates: [] },
         distancia_km: 0,
         duracao_min: 0,
       });
     }
 
-    const waypoints = [
-      `${estab.longitude},${estab.latitude}`,
-      ...pins.map((p) => `${p.longitude},${p.latitude}`),
-    ].join(";");
+    // cache curto por conjunto de pontos
+    const chaveCache = JSON.stringify([loja, pins.map((p) => [p.id_pedido, p.latitude, p.longitude])]);
+    const emCache = rotaMapaCache.get(chaveCache);
+    if (emCache && Date.now() - emCache.ts < ROTA_MAPA_TTL_MS) {
+      return res.status(200).json({ ...emCache.payload, sem_localizacao: semLocalizacao });
+    }
 
-    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${waypoints}`;
-    const { data } = await axios.get(osrmUrl, {
-      params: { overview: "full", geometries: "geojson" },
-      timeout: 12000,
+    const pontosPins = pins.map((p) => ({ lat: p.latitude, lng: p.longitude }));
+
+    // 1) ordens candidatas (índices de pins)
+    const candidatas = [];
+    let ordemRapida = null;
+    try { ordemRapida = await osrmOrdemRapida(loja, pontosPins); }
+    catch (e) { console.warn("[rota-mapa] OSRM /trip falhou:", e.message); }
+    const matriz = pins.length > 1 ? await matrizDuracao(loja, pontosPins) : null;
+    const ordemPerto = matriz ? ordemMaisPerto(matriz) : pins.map((_, i) => i);
+
+    candidatas.push({ opcao: ROTA_OPCOES[0], ordem: ordemRapida || ordemPerto });
+    candidatas.push({ opcao: ROTA_OPCOES[1], ordem: pins.map((_, i) => i) });
+    candidatas.push({ opcao: ROTA_OPCOES[2], ordem: ordemPerto });
+
+    // 2) descarta ordens repetidas
+    const vistas = new Set();
+    const distintas = candidatas.filter((c) => {
+      const assinatura = c.ordem.join(",");
+      if (vistas.has(assinatura)) return false;
+      vistas.add(assinatura);
+      return true;
     });
 
-    if (!data.routes || data.routes.length === 0) {
+    // 3) traça cada uma no OSRM (em série, para não estourar o limite do servidor público)
+    const rotas = [];
+    for (const c of distintas) {
+      try {
+        const sequencia = c.ordem.map((i) => pins[i]);
+        const r = await osrmRota([loja, ...sequencia.map((p) => ({ lat: p.latitude, lng: p.longitude }))]);
+        if (!r) continue;
+        let km = 0;
+        let seg = 0;
+        const paradas = sequencia.map((p, k) => {
+          const leg = r.legs[k] || { distance: 0, duration: 0 };
+          km += leg.distance;
+          seg += leg.duration;
+          return {
+            id_pedido: p.id_pedido,
+            ordem: k + 1,
+            distancia_km_acum: Number((km / 1000).toFixed(2)),
+            duracao_min_acum: Math.max(1, Math.round(seg / 60)),
+          };
+        });
+        rotas.push({
+          id: c.opcao.id,
+          titulo: c.opcao.titulo,
+          descricao: c.opcao.descricao,
+          ordem: sequencia.map((p) => p.id_pedido),
+          paradas,
+          geometry: r.geometry,
+          distancia_km: Number((r.distance / 1000).toFixed(2)),
+          duracao_min: Number((r.duration / 60).toFixed(0)),
+        });
+      } catch (e) {
+        console.warn(`[rota-mapa] falha ao traçar opção ${c.opcao.id}:`, e.message);
+      }
+    }
+
+    if (rotas.length === 0) {
       return res.status(502).json({ error: "OSRM não retornou rota." });
     }
-    const rota = data.routes[0];
 
-    return res.status(200).json({
-      estabelecimento: {
-        nome: estab.nome,
-        latitude: Number(estab.latitude),
-        longitude: Number(estab.longitude),
-      },
+    const payload = {
+      estabelecimento,
       pins,
-      geometry: rota.geometry,
-      distancia_km: Number((rota.distance / 1000).toFixed(2)),
-      duracao_min: Number((rota.duration / 60).toFixed(0)),
-    });
+      rotas,
+      // compatibilidade com a tela antiga: = primeira opção
+      geometry: rotas[0].geometry,
+      distancia_km: rotas[0].distancia_km,
+      duracao_min: rotas[0].duracao_min,
+    };
+
+    if (rotaMapaCache.size > 50) rotaMapaCache.clear();
+    rotaMapaCache.set(chaveCache, { ts: Date.now(), payload });
+
+    return res.status(200).json({ ...payload, sem_localizacao: semLocalizacao });
   } catch (err) {
     console.error("Erro /motoboy/rota-mapa:", err);
     return res.status(500).json({ error: "Erro ao calcular rota." });
