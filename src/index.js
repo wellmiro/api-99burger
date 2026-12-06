@@ -4847,13 +4847,56 @@ function pedidoEhEntrega(p) {
     return local !== "RETIRADA" || Number(p.vl_entrega) > 0;
 }
 
-// Lança Error com .status se algo não bater. Devolve { frete, lat, lng, rota } quando está tudo certo.
+// Substitua a função validarEntregaPublica existente por esta:
 async function validarEntregaPublica(slug, p) {
     const erro = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
 
     const lat = parseFloat(p.lat_entrega), lng = parseFloat(p.lng_entrega);
     if (!Number.isFinite(lat) || !Number.isFinite(lng))
-        throw erro(400, "Localização da entrega não informada. Confirme o pino no mapa e tente de novo.");
+        throw erro(400, "Localização da entrega obrigatória. Marque o pino no mapa antes de finalizar.");
+
+    const estRows = await executeQuery(
+        "SELECT latitude, longitude FROM estabelecimento WHERE slug = ? LIMIT 1",
+        [slug]
+    );
+    if (estRows.length > 0 && estRows[0].latitude && estRows[0].longitude) {
+        const distLoja = haversineMetros(Number(estRows[0].latitude), Number(estRows[0].longitude), lat, lng);
+        if (distLoja < 15) {
+            throw erro(400, "Arraste o pino no mapa até o local da entrega (o pino ainda está em cima da lanchonete).");
+        }
+    }
+
+    const modoEntrega = String(p.modo_entrega || "pino").trim().toLowerCase();
+
+    // Caso o cliente tenha marcado "Não estou no local da entrega", valida se o pino bate com o endereço digitado
+    if (modoEntrega === "endereco_terceiro") {
+        const enderecoTexto = String(p.endereco_entrega || "").split("|")[0].trim();
+        const cidadeDigitada = normalizarTexto(p.cidade_entrega);
+        const ufDigitada = String(p.uf_entrega || "").trim().toUpperCase();
+        if (!enderecoTexto || !cidadeDigitada || !ufDigitada) {
+            throw erro(400, "Preencha rua, número, bairro, cidade e UF da entrega.");
+        }
+
+        try {
+            const q = `${enderecoTexto}, Brasil`;
+            const r = await axios.get("https://openstreetmap.org", {
+                params: { format: "jsonv2", countrycodes: "br", limit: 1, q },
+                headers: { "User-Agent": "99Burger-Checkout/1.0" },
+                timeout: 5000
+            });
+            if (Array.isArray(r.data) && r.data.length > 0) {
+                const latGeo = parseFloat(r.data[0].lat);
+                const lngGeo = parseFloat(r.data[0].lon);
+                const desvioMetros = haversineMetros(lat, lng, latGeo, lngGeo);
+                if (desvioMetros > 1500) {
+                    throw erro(422, "O endereço digitado não confere com a localização calculada. Confira a rua e o número.");
+                }
+            }
+        } catch (geoErr) {
+            if (geoErr.status) throw geoErr;
+            console.warn("[Entrega] Falha ao revalidar endereço terceiro:", geoErr.message);
+        }
+    }
 
     // 1) recalcula o frete no servidor
     const calc = await calcularFretePorSlug(slug, lat, lng);
@@ -4879,7 +4922,7 @@ async function validarEntregaPublica(slug, p) {
         }
     }
 
-    return { frete: freteServidor, lat, lng, rota: `https://www.google.com/maps?q=${lat},${lng}`, distancia_km: calc.distancia_km };
+    return { frete: freteServidor, lat, lng, rota: `https://google.com{lat},${lng}`, distancia_km: calc.distancia_km };
 }
 
 // =====================================================================
@@ -6304,6 +6347,57 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
     console.error("Erro /motoboy/meu-perfil:", err);
     return res.status(500).json({ error: "Erro ao carregar perfil do motoboy." });
   }
+});
+
+app.get("/geocode/endereco-exato", async function (req, res) {
+    try {
+        const rua = String(req.query.rua || "").trim();
+        const numero = String(req.query.numero || "").trim();
+        const bairro = String(req.query.bairro || "").trim();
+        const cidade = String(req.query.cidade || "").trim();
+        const uf = String(req.query.uf || "").trim().toUpperCase();
+
+        if (!rua || !cidade || uf.length < 2) {
+            return res.status(400).json({ error: "Informe rua, cidade e UF para localizar o endereço." });
+        }
+
+        const numLimpo = numero && numero.toUpperCase() !== "S/N" ? numero : "";
+        const consultas = [
+            [numLimpo ? `${rua}, ${numLimpo}` : rua, bairro, cidade, uf, "Brasil"].filter(Boolean).join(", "),
+            [rua, bairro, cidade, uf, "Brasil"].filter(Boolean).join(", "),
+            [rua, cidade, uf, "Brasil"].filter(Boolean).join(", ")
+        ];
+
+        for (const q of consultas) {
+            const r = await axios.get("https://openstreetmap.org", {
+                params: { format: "jsonv2", addressdetails: 1, countrycodes: "br", limit: 1, q },
+                headers: { "User-Agent": "99Burger-Checkout/1.0" },
+                timeout: 6000
+            });
+            if (Array.isArray(r.data) && r.data.length > 0) {
+                const item = r.data[0];
+                const addr = item.address || {};
+                const cidadeAchada = normalizarTexto(addr.city || addr.town || addr.village || addr.municipality || "");
+                const cidadePedida = normalizarTexto(cidade);
+                if (cidadeAchada && !cidadeAchada.includes(cidadePedida) && !cidadePedida.includes(cidadeAchada)) {
+                    continue;
+                }
+                return res.status(200).json({
+                    lat: parseFloat(item.lat),
+                    lng: parseFloat(item.lon),
+                    display_name: item.display_name,
+                    precisao: item.type || "street"
+                });
+            }
+        }
+
+        return res.status(404).json({
+            error: "Não encontramos esse endereço no mapa. Confira o nome da rua e o número ou peça para a pessoa te mandar a localização."
+        });
+    } catch (e) {
+        console.error("[geocode/endereco-exato] erro:", e.message);
+        return res.status(502).json({ error: "Serviço de mapas indisponível no momento." });
+    }
 });
 
 const port = process.env.PORT || 3000;
