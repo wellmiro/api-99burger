@@ -5826,26 +5826,133 @@ app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, re
     }
 });
 
-// Histórico: repasses já pagos ao motoboy (baixa manual ou automática) da loja do usuário logado
+// Histórico: repasses já pagos ao motoboy (baixa manual ou automática) da loja do usuário logado.
+// Filtros opcionais (query string), todos aplicados no dia do turno (data_turno; sem a coluna, dia do pagamento):
+//   ?mes=YYYY-MM                     um mês inteiro
+//   ?data_inicio=YYYY-MM-DD&data_fim=YYYY-MM-DD   período personalizado (ignorados se vier "mes")
+//   ?id_motorista=N                  só um motoboy
+//   ?limite=N                        máximo de linhas (padrão 1000, teto 2000)
+// Cada linha traz também "dia_ref" (YYYY-MM-DD) já calculado no servidor, sem deslocamento de fuso.
 app.get('/motoboys/repasses-pagos', token.ValidateJWT, async (req, res) => {
     try {
         const id_estabelecimento = req.id_estabelecimento;
         if (!id_estabelecimento) {
             return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
         }
+
+        const cols = await obterColunas('motoboy_repasse');
+        const exprDia = cols.has('data_turno') ? 'COALESCE(r.data_turno, DATE(r.pago_em))' : 'DATE(r.pago_em)';
+
+        const reDia = /^\d{4}-\d{2}-\d{2}$/;
+        const q = req.query || {};
+        let inicio = null;
+        let fim = null;
+        if (/^\d{4}-(0[1-9]|1[0-2])$/.test(String(q.mes || ''))) {
+            const [ano, mesNum] = String(q.mes).split('-').map(Number);
+            inicio = `${q.mes}-01`;
+            fim = `${q.mes}-${pad2(new Date(Date.UTC(ano, mesNum, 0)).getUTCDate())}`;
+        } else {
+            if (q.data_inicio !== undefined && q.data_inicio !== '') {
+                if (!reDia.test(String(q.data_inicio))) return res.status(400).json({ error: 'data_inicio inválida (use YYYY-MM-DD).' });
+                inicio = String(q.data_inicio);
+            }
+            if (q.data_fim !== undefined && q.data_fim !== '') {
+                if (!reDia.test(String(q.data_fim))) return res.status(400).json({ error: 'data_fim inválida (use YYYY-MM-DD).' });
+                fim = String(q.data_fim);
+            }
+        }
+        if (inicio && fim && inicio > fim) {
+            return res.status(400).json({ error: 'A data inicial não pode ser maior que a data final.' });
+        }
+
+        const where = ['r.id_estabelecimento = ?', "r.status = 'PAGO'"];
+        const params = [id_estabelecimento];
+        if (inicio) { where.push(`${exprDia} >= ?`); params.push(inicio); }
+        if (fim) { where.push(`${exprDia} <= ?`); params.push(fim); }
+
+        if (q.id_motorista !== undefined && q.id_motorista !== '') {
+            const idMot = Number(q.id_motorista);
+            if (!Number.isInteger(idMot) || idMot <= 0) return res.status(400).json({ error: 'id_motorista inválido.' });
+            where.push('r.id_motorista = ?');
+            params.push(idMot);
+        }
+
+        let limite = parseInt(q.limite, 10);
+        if (!Number.isFinite(limite) || limite <= 0) limite = 1000;
+        limite = Math.min(limite, 2000);
+
         const rows = await executeQuery(
-            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista
+            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista,
+                    DATE_FORMAT(${exprDia}, '%Y-%m-%d') AS dia_ref
                FROM motoboy_repasse r
                INNER JOIN motorista m ON m.id_motorista = r.id_motorista
                LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
-              WHERE r.id_estabelecimento = ? AND r.status = 'PAGO'
-              ORDER BY r.id_repasse DESC
-              LIMIT 90`,
-            [id_estabelecimento]
+              WHERE ${where.join(' AND ')}
+              ORDER BY ${exprDia} DESC, r.id_repasse DESC
+              LIMIT ${limite}`,
+            params
         );
         return res.status(200).json(rows);
     } catch (e) {
         console.error('[RepasseMotoboy] Erro ao listar repasses pagos:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// Situação da chave Pix dos motoboys da loja (alerta do módulo financeiro) + entregas ainda sem repasse.
+// chave_status: 'OK' | 'SEM_CHAVE' | 'INVALIDA'. A chave completa nunca sai daqui (só os 4 últimos caracteres).
+app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
+    try {
+        const id_estabelecimento = req.id_estabelecimento;
+        if (!id_estabelecimento) {
+            return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
+        }
+        const corteBase = /^\d{4}-\d{2}-\d{2}$/.test(String(process.env.REPASSE_MOTOBOY_DATA_INICIO || ''))
+            ? process.env.REPASSE_MOTOBOY_DATA_INICIO
+            : formatarDataUTC(new Date(Date.now() - 30 * 86400000));
+        const corte = `${corteBase} 00:00:00`;
+
+        const rows = await executeQuery(
+            `SELECT m.id_motorista,
+                    COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome,
+                    m.chave_pix,
+                    (SELECT COUNT(*) FROM pedido p
+                      WHERE p.id_estabelecimento = m.id_estabelecimento AND p.id_motorista = m.id_motorista
+                        AND p.status = 'F' AND p.vl_entrega > 0 AND p.id_repasse_motoboy IS NULL AND p.dt_pedido >= ?) AS entregas_sem_repasse,
+                    (SELECT COALESCE(SUM(p.vl_entrega), 0) FROM pedido p
+                      WHERE p.id_estabelecimento = m.id_estabelecimento AND p.id_motorista = m.id_motorista
+                        AND p.status = 'F' AND p.vl_entrega > 0 AND p.id_repasse_motoboy IS NULL AND p.dt_pedido >= ?) AS valor_sem_repasse
+               FROM motorista m
+               LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
+              WHERE m.id_estabelecimento = ?
+              ORDER BY nome`,
+            [corte, corte, id_estabelecimento]
+        );
+
+        const lista = rows.map(r => {
+            const chave = String(r.chave_pix || '').trim();
+            let chave_status = 'OK';
+            if (!chave) {
+                chave_status = 'SEM_CHAVE';
+            } else {
+                try {
+                    gerarPixCopiaECola({ chave, valor: 1, nome: r.nome, cidade: REPASSE_MOTOBOY_CIDADE });
+                } catch (_) {
+                    chave_status = 'INVALIDA';
+                }
+            }
+            return {
+                id_motorista: r.id_motorista,
+                nome: r.nome,
+                chave_status,
+                chave_final: chave ? chave.slice(-4) : null,
+                entregas_sem_repasse: Number(r.entregas_sem_repasse || 0),
+                valor_sem_repasse: Number(r.valor_sem_repasse || 0)
+            };
+        });
+        return res.status(200).json(lista);
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro ao consultar situação do Pix dos motoboys:', e);
         return res.status(500).json({ error: e.message });
     }
 });
