@@ -2822,6 +2822,10 @@ app.post('/pedidos/publico', async (req, res) => {
 
     // 🛑 Antifraude da entrega: frete recalculado no servidor + cidade digitada x local do pino
     if (pedidoEhEntrega(p)) {
+        if (p.pino_confirmado === false || p.pino_confirmado === 0 || p.pino_confirmado === "false") {
+            return res.status(400).json({ error: "Confirme a localização exata da entrega no mapa antes de finalizar o pedido." });
+        }
+
         try {
             const v = await validarEntregaPublica(p.slug, p);
             p.vl_entrega = v.frete;   // valor do servidor manda
@@ -2832,6 +2836,10 @@ app.post('/pedidos/publico', async (req, res) => {
     } else {
         p.vl_entrega = 0;
     }
+
+
+
+
 
     const chave = p.idempotency_key ? `${p.slug}:${p.idempotency_key}` : null;
 
