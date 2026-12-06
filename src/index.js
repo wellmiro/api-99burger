@@ -6408,6 +6408,57 @@ app.get("/geocode/endereco-exato", async function (req, res) {
     }
 });
 
+// 🕒 Coloca motoboys online como 'offline' 30 minutos após o encerramento do cardápio digital
+async function desligarMotoboysAposFechamento() {
+    try {
+        const lojas = await executeQuery(
+            `SELECT id_estabelecimento, horario_abertura, horario_fechamento, COALESCE(fuso_horario_cidade, -3) AS fuso
+             FROM estabelecimento`
+        );
+
+        for (const loja of lojas) {
+            const semana = await carregarHorariosSemana(
+                loja.id_estabelecimento,
+                loja.horario_abertura,
+                loja.horario_fechamento
+            );
+
+            // Se não há nenhum horário configurado na semana, não desliga
+            if (!semana.some(d => dadosTurno(d))) continue;
+
+            const fusoHoras = Number(loja.fuso) || -3;
+            const agoraLocal = new Date(Date.now() + fusoHoras * 3600000);
+            const jan = janelaDoTurnoMotoboy(semana, fusoHoras);
+
+            // janelaDoTurnoMotoboy retorna o último turno que já abriu;
+            // se agora >= fim + 30 minutos (e a loja continua fechada), passa os motoboys para offline
+            const avaliacao = avaliarHorarioAgora(semana, agoraNoFuso(fusoHoras));
+            const passou30MinDoFim = agoraLocal.getTime() >= (jan.fim.getTime() + 30 * 60 * 1000);
+
+            if (!avaliacao.aberto && passou30MinDoFim) {
+                const resUpdate = await executeQuery(
+                    `UPDATE motorista
+                     SET status_trabalho = 'offline'
+                     WHERE id_estabelecimento = ?
+                       AND LOWER(COALESCE(status_trabalho, '')) = 'online'`,
+                    [loja.id_estabelecimento]
+                );
+                if (resUpdate && resUpdate.affectedRows > 0) {
+                    console.log(`[Motoboy Auto-Offline] Estabelecimento ${loja.id_estabelecimento}: ${resUpdate.affectedRows} motoboy(s) colocado(s) em offline.`);
+                }
+            }
+        }
+    } catch (e) {
+        console.error("[Motoboy Auto-Offline] Erro:", e.message);
+    }
+}
+
+
+// Executa 15s após subir o servidor e depois a cada 5 minutos
+setTimeout(desligarMotoboysAposFechamento, 15000);
+setInterval(desligarMotoboysAposFechamento, 5 * 60 * 1000);
+
+
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
     console.log(`API 99Burger rodando na porta ${port}`);
