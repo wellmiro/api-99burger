@@ -5076,6 +5076,12 @@ const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
 
 // Modo do repasse: 'auto' = Mercado Pago Payouts (padrão) | 'manual' = gera Pix Copia e Cola e fica PENDENTE_PAGAMENTO
 const REPASSE_MOTOBOY_MODO = String(process.env.REPASSE_MOTOBOY_MODO || 'auto').toLowerCase();
+// Se o Mercado Pago recusar a assinatura do Payout, cai para o modo manual até o próximo restart
+// (evita criar um repasse em ERRO a cada ciclo; o Pix Copia e Cola passa a ser gerado normalmente)
+let repasseAssinaturaInvalida = false;
+function modoRepasse() {
+    return (REPASSE_MOTOBOY_MODO === 'manual' || repasseAssinaturaInvalida) ? 'manual' : 'auto';
+}
 // Cidade usada no BR Code do modo manual
 const REPASSE_MOTOBOY_CIDADE = process.env.REPASSE_MOTOBOY_CIDADE || 'PILAR DO SUL';
 
@@ -5519,7 +5525,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
 
     // MODO MANUAL: não chama o Mercado Pago. Gera o Pix Copia e Cola e deixa o repasse aguardando baixa manual.
     // Os pedidos continuam vinculados ao repasse (id_repasse_motoboy), então não são cobrados de novo.
-    if (REPASSE_MOTOBOY_MODO === 'manual') {
+    if (modoRepasse() === 'manual') {
         try {
             let nomeMotoboy = 'MOTOBOY';
             try {
@@ -5584,6 +5590,11 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, pedidos: qtdPedidos, status: 'PAGO', mp_transfer_id: dados.id || null };
     } catch (e) {
         const msg = e.definitivo ? e.message : mensagemErroMP(e);
+        if (/invalid signature/i.test(msg)) {
+            repasseAssinaturaInvalida = true;
+            console.error('[RepasseMotoboy] Mercado Pago recusou a assinatura do Payout. Modo MANUAL ativado até reiniciar o servidor. ' +
+                          'Configure MP_PAYOUT_PRIVATE_KEY ou defina REPASSE_MOTOBOY_MODO=manual.');
+        }
         // Sem resposta (timeout/queda de rede) ou 5xx: o Pix PODE ter saído. Não solta os pedidos
         // (evita pagar em dobro numa nova tentativa); fica ERRO para conferência manual.
         const incerto = !e.definitivo && (!e.response || e.response.status >= 500);
@@ -5644,7 +5655,7 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
             const tokenLoja = String(loja.mp_access_token || '').trim();
             const permitePlataforma = lojasTokenPlataforma.has(String(loja.id_estabelecimento));
             let tokenParaPagar = tokenLoja;
-            if (REPASSE_MOTOBOY_MODO === 'manual') {
+            if (modoRepasse() === 'manual') {
                 // Modo manual não usa o Mercado Pago: a loja não precisa de token (nada é enviado ao Payouts)
             } else if (!tokenLoja) {
                 if (permitePlataforma && tokenPlataforma) tokenParaPagar = tokenPlataforma;
