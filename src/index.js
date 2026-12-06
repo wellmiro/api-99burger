@@ -6108,7 +6108,7 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
       ...pins.map((p) => `${p.longitude},${p.latitude}`),
     ].join(";");
 
-    const osrmUrl = `https://project-osrm.org{waypoints}`;
+    const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${waypoints}`;
     const { data } = await axios.get(osrmUrl, {
       params: { overview: "full", geometries: "geojson" },
       timeout: 12000,
