@@ -4887,7 +4887,7 @@ async function validarEntregaPublica(slug, p) {
 
         try {
             const q = `${enderecoTexto}, Brasil`;
-            const r = await axios.get("https://openstreetmap.org", {
+            const r = await axios.get("https://nominatim.openstreetmap.org/search", {
                 params: { format: "jsonv2", countrycodes: "br", limit: 1, q },
                 headers: { "User-Agent": "99Burger-Checkout/1.0" },
                 timeout: 5000
@@ -4930,7 +4930,7 @@ async function validarEntregaPublica(slug, p) {
         }
     }
 
-    return { frete: freteServidor, lat, lng, rota: `https://google.com{lat},${lng}`, distancia_km: calc.distancia_km };
+    return { frete: freteServidor, lat, lng, rota: `https://www.google.com/maps?q=${lat},${lng}`, distancia_km: calc.distancia_km };
 }
 
 // =====================================================================
@@ -6377,7 +6377,7 @@ app.get("/geocode/endereco-exato", async function (req, res) {
         ];
 
         for (const q of consultas) {
-            const r = await axios.get("https://openstreetmap.org", {
+            const r = await axios.get("https://nominatim.openstreetmap.org/search", {
                 params: { format: "jsonv2", addressdetails: 1, countrycodes: "br", limit: 1, q },
                 headers: { "User-Agent": "99Burger-Checkout/1.0" },
                 timeout: 6000
