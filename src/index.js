@@ -20,6 +20,60 @@ app.use(cors({
     credentials: true
 }));
 
+// ================================================================
+// GEOCODIFICAÇÃO COM CACHE EM MEMÓRIA (usado por /motoboy/rota-mapa)
+// ================================================================
+const geocodeCache = new Map(); // chave = endereço normalizado
+const GEOCODE_TTL_MS = 1000 * 60 * 60 * 24; // 24h
+
+function normalizarEndereco(end) {
+  return String(end || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+async function geocodificarEndereco(endereco) {
+  const key = normalizarEndereco(endereco);
+  if (!key) return null;
+
+  const agora = Date.now();
+  const cache = geocodeCache.get(key);
+  if (cache && agora - cache.ts < GEOCODE_TTL_MS) return cache.coords;
+
+  try {
+    const url = "https://nominatim.openstreetmap.org/search";
+    const { data } = await axios.get(url, {
+      params: { q: endereco, format: "json", limit: 1, countrycodes: "br" },
+      headers: { "User-Agent": "KaddsBurguer/1.0 (motoboy-rota)" },
+      timeout: 8000,
+    });
+    if (Array.isArray(data) && data.length > 0) {
+      const coords = { lat: Number(data[0].lat), lng: Number(data[0].lon) };
+      geocodeCache.set(key, { coords, ts: agora });
+      return coords;
+    }
+  } catch (e) {
+    console.warn("[geocode] falha:", endereco, e.message);
+  }
+  return null;
+}
+
+// Extrai coords de uma string JSON em pedido.rota (ex: '{"lat":-23.5,"lng":-46.6}')
+function coordsDaRota(rota) {
+  if (!rota) return null;
+  const str = String(rota).trim();
+  const matchUrl = str.match(/[?&]q=(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/i);
+  if (matchUrl) {
+    return { lat: Number(matchUrl[1]), lng: Number(matchUrl[2]) };
+  }
+  try {
+    const parsed = typeof rota === "string" ? JSON.parse(rota) : rota;
+    if (parsed && parsed.lat != null && parsed.lng != null) {
+      return { lat: Number(parsed.lat), lng: Number(parsed.lng) };
+    }
+  } catch (_) {}
+  return null;
+}
+
+
 // --- ROTAS DO MERCADO PAGO ---
 const registrarRotasMercadoPago = require("./routes/mercadopago");
 registrarRotasMercadoPago(app);
@@ -5875,14 +5929,29 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
                 nome_cliente: p.nome_cliente,
                 endereco_entrega: p.endereco_entrega,
                 fone_cliente: p.fone_cliente,
-                vl_entrega: Number(p.vl_entrega || 0),
-                vl_total: Number(p.vl_total || 0),
+                vl_entrega: num(p.vl_entrega),
+                vl_total: num(p.vl_total),
                 forma_pagamento: p.forma_pagamento,
+                rota: p.rota || null,
+                status: p.status,
+                dt_pedido: p.dt_pedido,
+                repassado: !!p.id_repasse_motoboy
+            })),
+            entregas: pedidos.map((p) => ({
+                id_pedido: p.id_pedido,
+                nome_cliente: p.nome_cliente,
+                endereco_entrega: p.endereco_entrega,
+                fone_cliente: p.fone_cliente,
+                vl_entrega: num(p.vl_entrega),
+                vl_total: num(p.vl_total),
+                forma_pagamento: p.forma_pagamento,
+                rota: p.rota || null,
                 status: p.status,
                 dt_pedido: p.dt_pedido,
                 repassado: !!p.id_repasse_motoboy
             }))
         });
+
     } catch (e) {
         console.error("GET /motoboy/meu-perfil:", e.message);
         return res.status(500).json({ error: "Erro ao carregar o perfil do motoboy." });
@@ -5979,6 +6048,262 @@ app.get("/motoboy/meus-repasses", token.ValidateJWT, async (req, res) => {
         console.error("GET /motoboy/meus-repasses:", e.message);
         return res.status(500).json({ error: "Erro ao listar os repasses." });
     }
+});
+
+app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
+  try {
+    const mot = await getMotoristaDoToken(req);
+    if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+    const estabRows = await executeQuery(
+      `SELECT nome, latitude, longitude FROM estabelecimento WHERE id_estabelecimento = ?`,
+      [mot.id_estabelecimento]
+    );
+    const estab = estabRows[0];
+    if (!estab || !estab.latitude || !estab.longitude) {
+      return res.status(400).json({ error: "Coordenadas do estabelecimento não configuradas." });
+    }
+
+    const entregas = await executeQuery(
+      `SELECT id_pedido, nome_cliente, endereco_entrega, rota, status
+         FROM pedido
+        WHERE id_motorista = ?
+          AND id_estabelecimento = ?
+          AND COALESCE(status, '') NOT IN ('F', 'C', 'W')
+        ORDER BY id_pedido ASC`,
+      [mot.id_motorista, mot.id_estabelecimento]
+    );
+
+    const pins = [];
+    for (const e of entregas) {
+      let coords = coordsDaRota(e.rota);
+      if (!coords) coords = await geocodificarEndereco(e.endereco_entrega);
+      if (coords) {
+        pins.push({
+          id_pedido: e.id_pedido,
+          nome_cliente: e.nome_cliente,
+          endereco: e.endereco_entrega,
+          latitude: coords.lat,
+          longitude: coords.lng,
+        });
+      }
+    }
+
+    if (pins.length === 0) {
+      return res.status(200).json({
+        estabelecimento: {
+          nome: estab.nome,
+          latitude: Number(estab.latitude),
+          longitude: Number(estab.longitude),
+        },
+        pins: [],
+        geometry: { type: "LineString", coordinates: [] },
+        distancia_km: 0,
+        duracao_min: 0,
+      });
+    }
+
+    const waypoints = [
+      `${estab.longitude},${estab.latitude}`,
+      ...pins.map((p) => `${p.longitude},${p.latitude}`),
+    ].join(";");
+
+    const osrmUrl = `https://project-osrm.org{waypoints}`;
+    const { data } = await axios.get(osrmUrl, {
+      params: { overview: "full", geometries: "geojson" },
+      timeout: 12000,
+    });
+
+    if (!data.routes || data.routes.length === 0) {
+      return res.status(502).json({ error: "OSRM não retornou rota." });
+    }
+    const rota = data.routes[0];
+
+    return res.status(200).json({
+      estabelecimento: {
+        nome: estab.nome,
+        latitude: Number(estab.latitude),
+        longitude: Number(estab.longitude),
+      },
+      pins,
+      geometry: rota.geometry,
+      distancia_km: Number((rota.distance / 1000).toFixed(2)),
+      duracao_min: Number((rota.duration / 60).toFixed(0)),
+    });
+  } catch (err) {
+    console.error("Erro /motoboy/rota-mapa:", err);
+    return res.status(500).json({ error: "Erro ao calcular rota." });
+  }
+});
+
+
+
+app.get("/motoboy/minhas-entregas", token.ValidateJWT, async (req, res) => {
+  try {
+    const mot = await getMotoristaDoToken(req);
+    if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+    const filtro = req.query.filtro === "historico" ? "historico" : "turno";
+    const lojaRows = await executeQuery(
+      `SELECT nome, latitude, longitude, fuso_horario_cidade, horario_abertura, horario_fechamento
+         FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1`,
+      [mot.id_estabelecimento]
+    );
+    const loja = lojaRows[0] || null;
+
+    let sql = `
+      SELECT p.id_pedido, p.nome_cliente, p.fone_cliente,
+             p.endereco_entrega, p.rota,
+             p.vl_entrega, p.vl_total, p.forma_pagamento, p.troco,
+             p.status,
+             DATE_FORMAT(p.dt_pedido, '%Y-%m-%d %H:%i:%s') AS dt_pedido
+        FROM pedido p
+       WHERE p.id_motorista = ?
+         AND p.id_estabelecimento = ?
+         AND COALESCE(p.status, '') NOT IN ('C', 'W')
+    `;
+    const params = [mot.id_motorista, mot.id_estabelecimento];
+
+    if (filtro === "turno" && loja) {
+      const semana = await carregarHorariosSemana(mot.id_estabelecimento, loja.horario_abertura, loja.horario_fechamento);
+      const jan = janelaDoTurnoMotoboy(semana, loja.fuso_horario_cidade);
+      sql += ` AND p.dt_pedido >= ? AND p.dt_pedido < ? `;
+      params.push(mbParaMysql(jan.ini), mbParaMysql(jan.fim));
+    }
+
+    sql += ` ORDER BY (p.status NOT IN ('F','C')) DESC, p.dt_pedido DESC `;
+    if (filtro === "historico") sql += " LIMIT 50 ";
+
+    const entregas = await executeQuery(sql, params);
+
+    return res.status(200).json({
+      filtro,
+      estabelecimento: loja ? { nome: loja.nome, latitude: loja.latitude, longitude: loja.longitude } : null,
+      entregas: entregas.map((e) => ({
+        ...e,
+        vl_entrega: Number(e.vl_entrega || 0),
+        vl_total: Number(e.vl_total || 0),
+        troco: Number(e.troco || 0),
+      })),
+    });
+  } catch (err) {
+    console.error("Erro /motoboy/minhas-entregas:", err);
+    return res.status(500).json({ error: "Erro ao buscar entregas." });
+  }
+});
+
+
+app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
+  const id_usuario = req.id_usuario;
+  const id_estabelecimento = req.id_estabelecimento;
+
+  try {
+    // ---- Motorista ----
+    const motoristaRows = await executeQuery(
+      `SELECT u.id_usuario, u.nome, u.email, u.placa, u.modelo_moto,
+              u.chave_pix, u.status_trabalho, u.latitude, u.longitude
+         FROM usuario u
+        WHERE u.id_usuario = ? AND u.id_estabelecimento = ?`,
+      [id_usuario, id_estabelecimento]
+    );
+    if (motoristaRows.length === 0) {
+      return res.status(404).json({ error: "Motoboy não encontrado." });
+    }
+    const motorista = motoristaRows[0];
+
+    // ---- Estabelecimento ----
+    const estabRows = await executeQuery(
+      `SELECT id_estabelecimento, nome, latitude, longitude
+         FROM estabelecimento WHERE id_estabelecimento = ?`,
+      [id_estabelecimento]
+    );
+    const estabelecimento = estabRows[0] || null;
+
+    // ---- Turno atual (janela configurada) ----
+    const agora = new Date();
+    const horaStr = `${String(agora.getHours()).padStart(2, "0")}:${String(agora.getMinutes()).padStart(2, "0")}`;
+
+    let janela = null;
+    try {
+      const cfgRows = await executeQuery(
+        `SELECT hora_inicio_turno, hora_fim_turno
+           FROM motoboy_config WHERE id_estabelecimento = ? LIMIT 1`,
+        [id_estabelecimento]
+      );
+      if (cfgRows.length) {
+        janela = {
+          inicio: cfgRows[0].hora_inicio_turno || "00:00",
+          fim: cfgRows[0].hora_fim_turno || "23:59",
+        };
+      }
+    } catch (e) { /* tabela pode não existir; segue sem janela */ }
+
+    // ---- Entregas do turno ----
+    // Busca pedidos atribuídos ao motoboy (finalizados ou em andamento).
+    let filtroJanela = "";
+    const params = [id_usuario, id_estabelecimento];
+    if (janela) {
+      // Usa o horário atual para limitar o turno do dia
+      filtroJanela = ` AND TIME(p.dt_pedido) >= ? AND TIME(p.dt_pedido) <= ? `;
+      params.push(janela.inicio, janela.fim);
+    } else {
+      // Sem janela: pega o dia de hoje
+      filtroJanela = ` AND DATE(p.dt_pedido) = CURDATE() `;
+    }
+
+    const entregas = await executeQuery(
+      `SELECT p.id_pedido,
+              p.nome_cliente,
+              p.fone_cliente,
+              p.endereco_entrega,
+              p.rota,
+              p.vl_entrega,
+              p.vl_total,
+              p.forma_pagamento,
+              p.troco,
+              p.status,
+              DATE_FORMAT(p.dt_pedido, '%Y-%m-%d %H:%i:%s') AS dt_pedido
+         FROM pedido p
+        WHERE p.id_motorista = ?
+          AND p.id_estabelecimento = ?
+          AND p.status <> 'C'
+          ${filtroJanela}
+        ORDER BY (p.status NOT IN ('F','C')) DESC, p.dt_pedido DESC`,
+      params
+    );
+
+    // Totais do turno
+    const concluidas = entregas.filter((e) => e.status === "F");
+    const andamento = entregas.filter((e) => e.status !== "F");
+    const valorBruto = concluidas.reduce((s, e) => s + Number(e.vl_entrega || 0), 0);
+    const desconto = Number((valorBruto * 0.02).toFixed(2));
+    const valorLiquido = Number((valorBruto - desconto).toFixed(2));
+
+    // Converte vl_* para Number (MySQL pode devolver como string)
+    const entregasNorm = entregas.map((e) => ({
+      ...e,
+      vl_entrega: Number(e.vl_entrega || 0),
+      vl_total: Number(e.vl_total || 0),
+      troco: Number(e.troco || 0),
+    }));
+
+    return res.status(200).json({
+      motorista,
+      estabelecimento,
+      turno: {
+        janela,
+        qtd_entregas_concluidas: concluidas.length,
+        qtd_entregas_andamento: andamento.length,
+        valor_bruto_turno: valorBruto,
+        valor_desconto_turno: desconto,
+        valor_liquido_turno: valorLiquido,
+      },
+      entregas: entregasNorm,   // <- lido pelo MotoboyHome e pela nova aba
+    });
+  } catch (err) {
+    console.error("Erro /motoboy/meu-perfil:", err);
+    return res.status(500).json({ error: "Erro ao carregar perfil do motoboy." });
+  }
 });
 
 const port = process.env.PORT || 3000;
