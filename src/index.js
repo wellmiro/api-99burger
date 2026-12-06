@@ -21,57 +21,277 @@ app.use(cors({
 }));
 
 // ================================================================
-// GEOCODIFICAÇÃO COM CACHE EM MEMÓRIA (usado por /motoboy/rota-mapa)
+// LOCALIZAÇÃO DA ENTREGA (usada pelo app do motoboy)
+// Ordem de confiança:
+//   1) "pino"          -> coordenadas gravadas em pedido.rota (cardápio digital)
+//   2) "historico"     -> pino de outro pedido do MESMO cliente/endereço
+//   3) "endereco"      -> geocodificação do texto, com número da casa, dentro da região da loja
+//   4) "aproximado"    -> geocodificação só da rua (sem achar o número) -> o app avisa
+//   5) "indisponivel"  -> sem endereço / sem número / não achou -> o app NÃO mostra Maps/Waze
+//   (   "pendente"     -> ainda geocodificando; aparece na próxima atualização)
+// Nunca se confia em busca solta pelo nome da rua: o resultado precisa cair
+// dentro de MOTOBOY_GEOCODE_MAX_KM (padrão 40 km) da loja.
 // ================================================================
-const geocodeCache = new Map(); // chave = endereço normalizado
-const GEOCODE_TTL_MS = 1000 * 60 * 60 * 24; // 24h
+const GEO_MAX_KM = Number(process.env.MOTOBOY_GEOCODE_MAX_KM) || 40;
+const GEO_VIEWBOX_GRAUS = 0.45;            // ~50 km em volta da loja
+const GEO_MAX_POR_REQ = 5;                 // máx. de buscas novas por requisição
+const GEO_TTL_OK_MS = 1000 * 60 * 60 * 24;
+const GEO_TTL_FALHA_MS = 1000 * 60 * 30;
+const localizacaoCache = new Map();        // chave = pedido + endereço + rota
+let geoFila = Promise.resolve();
+let geoUltimaChamada = 0;
 
-function normalizarEndereco(end) {
-  return String(end || "").trim().toLowerCase().replace(/\s+/g, " ");
+function coordsValidas(lat, lng) {
+  const la = Number(lat);
+  const ln = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln)) return null;
+  if (Math.abs(la) > 90 || Math.abs(ln) > 180) return null;
+  if (la === 0 && ln === 0) return null;
+  return { lat: la, lng: ln };
 }
 
-async function geocodificarEndereco(endereco) {
-  const key = normalizarEndereco(endereco);
-  if (!key) return null;
-
-  const agora = Date.now();
-  const cache = geocodeCache.get(key);
-  if (cache && agora - cache.ts < GEOCODE_TTL_MS) return cache.coords;
-
-  try {
-    const url = "https://nominatim.openstreetmap.org/search";
-    const { data } = await axios.get(url, {
-      params: { q: endereco, format: "json", limit: 1, countrycodes: "br" },
-      headers: { "User-Agent": "KaddsBurguer/1.0 (motoboy-rota)" },
-      timeout: 8000,
-    });
-    if (Array.isArray(data) && data.length > 0) {
-      const coords = { lat: Number(data[0].lat), lng: Number(data[0].lon) };
-      geocodeCache.set(key, { coords, ts: agora });
-      return coords;
-    }
-  } catch (e) {
-    console.warn("[geocode] falha:", endereco, e.message);
-  }
-  return null;
-}
-
-// Extrai coords de uma string JSON em pedido.rota (ex: '{"lat":-23.5,"lng":-46.6}')
+// Extrai lat/lng de pedido.rota. Aceita:
+//   https://www.google.com/maps?q=-23.88,-47.58   (formato gravado pelo checkout)
+//   ...?ll=lat,lng | ?destination=lat,lng | .../@lat,lng,17z | .../place/lat,lng
+//   '{"lat":-23.5,"lng":-46.6}'  |  "-23.5,-46.6"
 function coordsDaRota(rota) {
   if (!rota) return null;
   const str = String(rota).trim();
-  const matchUrl = str.match(/[?&]q=(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/i);
-  if (matchUrl) {
-    return { lat: Number(matchUrl[1]), lng: Number(matchUrl[2]) };
+  const N = "(-?\\d{1,3}(?:\\.\\d+)?)";
+  const padroes = [
+    new RegExp(`[?&](?:q|query|ll|destination|daddr|center)=${N}(?:%2C|,)\\s*${N}`, "i"),
+    new RegExp(`@${N},${N}`),
+    new RegExp(`/place/${N},${N}`),
+    new RegExp(`^${N}\\s*,\\s*${N}$`),
+  ];
+  for (const re of padroes) {
+    const m = str.match(re);
+    if (m) {
+      const c = coordsValidas(m[1], m[2]);
+      if (c) return c;
+    }
   }
   try {
     const parsed = typeof rota === "string" ? JSON.parse(rota) : rota;
     if (parsed && parsed.lat != null && parsed.lng != null) {
-      return { lat: Number(parsed.lat), lng: Number(parsed.lng) };
+      return coordsValidas(parsed.lat, parsed.lng);
     }
   } catch (_) {}
   return null;
 }
+
+function semAcento(t) {
+  return String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+}
+function soDigitos(v) { return String(v || "").replace(/\D/g, ""); }
+
+// Só a parte do endereço antes do " | Ref: ..." (a referência não ajuda o mapa)
+function enderecoPrincipal(end) { return String(end || "").split("|")[0].trim(); }
+function partesEndereco(end) {
+  return semAcento(enderecoPrincipal(end)).split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+// "123" | "sn" (sem número) | null (não achou número nenhum)
+function numeroDoEndereco(end) {
+  const partes = partesEndereco(end);
+  if (partes.length === 0) return null;
+  const reSN = /^(s\s*\/\s*n|s\.?\s*n\.?|sem\s+numero)$/;
+  const reNum = /^(?:n(?:o|um)?[.º°]?\s*)?(\d{1,5})[a-z]?$/;
+  for (const p of partes.slice(1, 3)) {
+    if (reSN.test(p)) return "sn";
+    const m = p.match(reNum);
+    if (m) return m[1];
+  }
+  const m1 = partes[0].match(/\s(?:n(?:o|um)?[.º°]?\s*)?(\d{1,5})[a-z]?$/); // "rua x 123"
+  if (m1) return m1[1];
+  if (/\bs\s*\/\s*n\b/.test(partes[0])) return "sn";
+  return null;
+}
+
+function ruaNormalizada(end) {
+  return (partesEndereco(end)[0] || "")
+    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/\b(rua|r|avenida|av|travessa|tv|alameda|estrada|rodovia)\b/g, " ")
+    .replace(/\s(?:\d+|s n|sn)$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function chaveEnderecoCompleto(end) {
+  return partesEndereco(end).join(" ").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function locIndisponivel(aviso) { return { tipo: "indisponivel", lat: null, lng: null, aviso: aviso || null }; }
+
+// Procura em pedidos anteriores um pino para o mesmo lugar:
+//  - mesmo telefone + mesma rua + mesmo número (ou ambos S/N), ou
+//  - endereço completo idêntico (com número) em qualquer cliente da loja.
+async function pinDeEnderecoAnterior(p, idEstab) {
+  const rua = ruaNormalizada(p.endereco_entrega);
+  const num = numeroDoEndereco(p.endereco_entrega);
+  if (!rua || rua.length < 3 || num === null) return null;
+
+  const fone = String(p.fone_cliente || "").trim();
+  const usaFone = soDigitos(fone).length >= 8;
+  const primeiro = enderecoPrincipal(p.endereco_entrega).split(",")[0].trim();
+  const like = "%" + primeiro.replace(/[\\%_]/g, "\\$&") + "%";
+
+  const params = [idEstab, p.id_pedido];
+  let filtro = "endereco_entrega LIKE ?";
+  if (usaFone) { filtro = "(fone_cliente = ? OR endereco_entrega LIKE ?)"; params.push(fone); }
+  params.push(like);
+
+  const rows = await executeQuery(
+    `SELECT id_pedido, endereco_entrega, rota, fone_cliente
+       FROM pedido
+      WHERE id_estabelecimento = ? AND id_pedido <> ?
+        AND rota IS NOT NULL AND rota <> ''
+        AND ${filtro}
+      ORDER BY id_pedido DESC
+      LIMIT 40`,
+    params
+  );
+
+  const chave = chaveEnderecoCompleto(p.endereco_entrega);
+  const fim9 = soDigitos(fone).slice(-9);
+  for (const r of rows) {
+    const c = coordsDaRota(r.rota);
+    if (!c) continue;
+    const mesmoFone = usaFone && soDigitos(r.fone_cliente).slice(-9) === fim9;
+    const mesmaRuaNum = ruaNormalizada(r.endereco_entrega) === rua && numeroDoEndereco(r.endereco_entrega) === num;
+    const mesmaChave = chaveEnderecoCompleto(r.endereco_entrega) === chave;
+    if ((num !== "sn" && mesmaChave) || (mesmoFone && mesmaRuaNum)) return c;
+  }
+  return null;
+}
+
+// Nominatim pede no máx. 1 requisição por segundo
+function nominatimNaFila(fn) {
+  const run = geoFila.then(async () => {
+    const espera = geoUltimaChamada + 1100 - Date.now();
+    if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+    geoUltimaChamada = Date.now();
+    return fn();
+  });
+  geoFila = run.catch(() => {});
+  return run;
+}
+
+// Busca o endereço SÓ na região da loja (viewbox + bounded) e confere a distância.
+// Retorna { lat, lng, preciso } | null (não achou) | { erroRede: true }
+async function geocodificarSeguro(end, loja, numero) {
+  const lojaLat = Number(loja && loja.latitude);
+  const lojaLng = Number(loja && loja.longitude);
+  if (!Number.isFinite(lojaLat) || !Number.isFinite(lojaLng)) return null;
+
+  const principal = enderecoPrincipal(end);
+  const orig = principal.split(",").map((s) => s.trim()).filter(Boolean);
+  const consultas = [principal];
+  if (orig.length > 2) consultas.push(`${orig[0]}, ${orig[1]}`);
+
+  const d = GEO_VIEWBOX_GRAUS;
+  const viewbox = `${lojaLng - d},${lojaLat + d},${lojaLng + d},${lojaLat - d}`; // esq,topo,dir,base
+
+  for (const q of consultas) {
+    let data;
+    try {
+      const r = await nominatimNaFila(() =>
+        axios.get("https://nominatim.openstreetmap.org/search", {
+          params: { q, format: "jsonv2", addressdetails: 1, countrycodes: "br", limit: 5, viewbox, bounded: 1 },
+          headers: { "User-Agent": "KaddsBurguer/1.0 (motoboy-rota)" },
+          timeout: 7000,
+        })
+      );
+      data = r.data;
+    } catch (e) {
+      console.warn("[geocode-seguro] falha:", q, e.message);
+      return { erroRede: true };
+    }
+    if (!Array.isArray(data)) continue;
+    for (const item of data) {
+      const c = coordsValidas(item.lat, item.lon);
+      if (!c) continue;
+      const km = haversineMetros(lojaLat, lojaLng, c.lat, c.lng) / 1000;
+      if (km > GEO_MAX_KM) continue;
+      const hn = semAcento(item.address && item.address.house_number).replace(/\D/g, "");
+      const preciso = !!hn && numero !== "sn" && hn === String(numero);
+      return { lat: c.lat, lng: c.lng, preciso };
+    }
+  }
+  return null;
+}
+
+async function resolverLocalizacaoPedido(p, loja, idEstab, podeGeocodificar) {
+  const pino = coordsDaRota(p.rota);
+  if (pino) return { tipo: "pino", lat: pino.lat, lng: pino.lng, aviso: null };
+
+  // entrega já finalizada sem pino: não vale gastar busca nem mostrar aviso
+  if (p.status === "F") return locIndisponivel(null);
+
+  const end = String(p.endereco_entrega || "").trim();
+  if (!enderecoPrincipal(end)) {
+    return locIndisponivel("Pedido sem endereço de entrega. Confirme com o cliente.");
+  }
+  const num = numeroDoEndereco(end);
+  if (num === null) {
+    return locIndisponivel("Endereço sem número: não dá para localizar com segurança. Confirme com o cliente.");
+  }
+
+  const chave = `${p.id_pedido}|${end}|${p.rota || ""}`;
+  const emCache = localizacaoCache.get(chave);
+  if (emCache && Date.now() < emCache.expira) return emCache.loc;
+  const guardar = (loc, ttl) => {
+    if (localizacaoCache.size > 500) localizacaoCache.clear();
+    localizacaoCache.set(chave, { loc, expira: Date.now() + ttl });
+    return loc;
+  };
+
+  try {
+    const hist = await pinDeEnderecoAnterior(p, idEstab);
+    if (hist) {
+      return guardar({ tipo: "historico", lat: hist.lat, lng: hist.lng, aviso: null }, GEO_TTL_OK_MS);
+    }
+
+    if (num === "sn") {
+      return guardar(
+        locIndisponivel("Endereço sem número (S/N) e sem pino salvo. Confirme o local com o cliente."),
+        GEO_TTL_FALHA_MS
+      );
+    }
+
+    if (!podeGeocodificar()) return { tipo: "pendente", lat: null, lng: null, aviso: null };
+
+    const g = await geocodificarSeguro(end, loja, num);
+    if (g && g.erroRede) return { tipo: "pendente", lat: null, lng: null, aviso: null };
+    if (!g) {
+      return guardar(
+        locIndisponivel("Não encontramos esse endereço no mapa. Confirme o local com o cliente."),
+        GEO_TTL_FALHA_MS
+      );
+    }
+    if (g.preciso) {
+      return guardar({ tipo: "endereco", lat: g.lat, lng: g.lng, aviso: null }, GEO_TTL_OK_MS);
+    }
+    return guardar(
+      { tipo: "aproximado", lat: g.lat, lng: g.lng, aviso: "Local aproximado (só a rua). Confirme o número com o cliente." },
+      GEO_TTL_OK_MS
+    );
+  } catch (e) {
+    console.warn("[localizacao] erro no pedido", p.id_pedido, e.message);
+    return locIndisponivel("Não foi possível localizar o endereço. Confirme com o cliente.");
+  }
+}
+
+// Resolve a localização de uma lista de pedidos -> Map(id_pedido -> localizacao)
+async function resolverLocalizacoes(pedidos, loja, idEstab) {
+  const out = new Map();
+  let restantes = GEO_MAX_POR_REQ;
+  const podeGeocodificar = () => restantes-- > 0;
+  for (const p of pedidos || []) {
+    out.set(p.id_pedido, await resolverLocalizacaoPedido(p, loja, idEstab, podeGeocodificar));
+  }
+  return out;
+}
+// ================== FIM LOCALIZAÇÃO DA ENTREGA ==================
 
 
 // --- ROTAS DO MERCADO PAGO ---
@@ -6064,7 +6284,7 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
         const jan = janelaDoTurnoMotoboy(semana, loja.fuso_horario_cidade);
 
         const pedidos = await executeQuery(
-            `SELECT id_pedido, nome_cliente, endereco_entrega, fone_cliente, vl_entrega, vl_total,
+            `SELECT id_pedido, nome_cliente, endereco_entrega, rota, fone_cliente, vl_entrega, vl_total,
                     forma_pagamento, status, id_repasse_motoboy,
                     DATE_FORMAT(dt_pedido, '%Y-%m-%d %H:%i:%s') AS dt_pedido
                FROM pedido
@@ -6074,6 +6294,8 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
               ORDER BY pedido.dt_pedido DESC`,
             [mot.id_motorista, mot.id_estabelecimento, mbParaMysql(jan.ini), mbParaMysql(jan.fim)]
         );
+
+        const localizacoes = await resolverLocalizacoes(pedidos, loja, mot.id_estabelecimento);
 
         const concluidas = pedidos.filter((p) => p.status === "F");
         const andamento = pedidos.filter((p) => p.status !== "F");
@@ -6126,6 +6348,7 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
                 vl_total: num(p.vl_total),
                 forma_pagamento: p.forma_pagamento,
                 rota: p.rota || null,
+                localizacao: localizacoes.get(p.id_pedido) || null,
                 status: p.status,
                 dt_pedido: p.dt_pedido,
                 repassado: !!p.id_repasse_motoboy
@@ -6139,6 +6362,7 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
                 vl_total: num(p.vl_total),
                 forma_pagamento: p.forma_pagamento,
                 rota: p.rota || null,
+                localizacao: localizacoes.get(p.id_pedido) || null,
                 status: p.status,
                 dt_pedido: p.dt_pedido,
                 repassado: !!p.id_repasse_motoboy
@@ -6346,7 +6570,7 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
     const estabelecimento = { nome: estab.nome, latitude: loja.lat, longitude: loja.lng };
 
     const entregas = await executeQuery(
-      `SELECT id_pedido, nome_cliente, endereco_entrega, rota, status
+      `SELECT id_pedido, nome_cliente, fone_cliente, endereco_entrega, rota, status
          FROM pedido
         WHERE id_motorista = ?
           AND id_estabelecimento = ?
@@ -6357,20 +6581,25 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
 
     const pins = [];
     const semLocalizacao = [];
+    const localizacoes = await resolverLocalizacoes(entregas, estab, mot.id_estabelecimento);
     for (const e of entregas) {
-      let coords = coordsDaRota(e.rota);
-      if (!coords) coords = await geocodificarEndereco(e.endereco_entrega);
-      if (coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
+      const loc = localizacoes.get(e.id_pedido);
+      if (loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
         pins.push({
           id_pedido: e.id_pedido,
           nome_cliente: e.nome_cliente,
           endereco: e.endereco_entrega,
           status: e.status,
-          latitude: coords.lat,
-          longitude: coords.lng,
+          latitude: loc.lat,
+          longitude: loc.lng,
+          origem: loc.tipo,
         });
       } else {
-        semLocalizacao.push({ id_pedido: e.id_pedido, endereco: e.endereco_entrega });
+        semLocalizacao.push({
+          id_pedido: e.id_pedido,
+          endereco: e.endereco_entrega,
+          aviso: (loc && loc.aviso) || null,
+        });
       }
     }
 
@@ -6514,12 +6743,14 @@ app.get("/motoboy/minhas-entregas", token.ValidateJWT, async (req, res) => {
     if (filtro === "historico") sql += " LIMIT 50 ";
 
     const entregas = await executeQuery(sql, params);
+    const localizacoes = await resolverLocalizacoes(entregas, loja, mot.id_estabelecimento);
 
     return res.status(200).json({
       filtro,
       estabelecimento: loja ? { nome: loja.nome, latitude: loja.latitude, longitude: loja.longitude } : null,
       entregas: entregas.map((e) => ({
         ...e,
+        localizacao: localizacoes.get(e.id_pedido) || null,
         vl_entrega: Number(e.vl_entrega || 0),
         vl_total: Number(e.vl_total || 0),
         troco: Number(e.troco || 0),
@@ -6531,119 +6762,6 @@ app.get("/motoboy/minhas-entregas", token.ValidateJWT, async (req, res) => {
   }
 });
 
-
-app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
-  const id_usuario = req.id_usuario;
-  const id_estabelecimento = req.id_estabelecimento;
-
-  try {
-    // ---- Motorista ----
-    const motoristaRows = await executeQuery(
-      `SELECT u.id_usuario, u.nome, u.email, u.placa, u.modelo_moto,
-              u.chave_pix, u.status_trabalho, u.latitude, u.longitude
-         FROM usuario u
-        WHERE u.id_usuario = ? AND u.id_estabelecimento = ?`,
-      [id_usuario, id_estabelecimento]
-    );
-    if (motoristaRows.length === 0) {
-      return res.status(404).json({ error: "Motoboy não encontrado." });
-    }
-    const motorista = motoristaRows[0];
-
-    // ---- Estabelecimento ----
-    const estabRows = await executeQuery(
-      `SELECT id_estabelecimento, nome, latitude, longitude
-         FROM estabelecimento WHERE id_estabelecimento = ?`,
-      [id_estabelecimento]
-    );
-    const estabelecimento = estabRows[0] || null;
-
-    // ---- Turno atual (janela configurada) ----
-    const agora = new Date();
-    const horaStr = `${String(agora.getHours()).padStart(2, "0")}:${String(agora.getMinutes()).padStart(2, "0")}`;
-
-    let janela = null;
-    try {
-      const cfgRows = await executeQuery(
-        `SELECT hora_inicio_turno, hora_fim_turno
-           FROM motoboy_config WHERE id_estabelecimento = ? LIMIT 1`,
-        [id_estabelecimento]
-      );
-      if (cfgRows.length) {
-        janela = {
-          inicio: cfgRows[0].hora_inicio_turno || "00:00",
-          fim: cfgRows[0].hora_fim_turno || "23:59",
-        };
-      }
-    } catch (e) { /* tabela pode não existir; segue sem janela */ }
-
-    // ---- Entregas do turno ----
-    // Busca pedidos atribuídos ao motoboy (finalizados ou em andamento).
-    let filtroJanela = "";
-    const params = [id_usuario, id_estabelecimento];
-    if (janela) {
-      // Usa o horário atual para limitar o turno do dia
-      filtroJanela = ` AND TIME(p.dt_pedido) >= ? AND TIME(p.dt_pedido) <= ? `;
-      params.push(janela.inicio, janela.fim);
-    } else {
-      // Sem janela: pega o dia de hoje
-      filtroJanela = ` AND DATE(p.dt_pedido) = CURDATE() `;
-    }
-
-    const entregas = await executeQuery(
-      `SELECT p.id_pedido,
-              p.nome_cliente,
-              p.fone_cliente,
-              p.endereco_entrega,
-              p.rota,
-              p.vl_entrega,
-              p.vl_total,
-              p.forma_pagamento,
-              p.troco,
-              p.status,
-              DATE_FORMAT(p.dt_pedido, '%Y-%m-%d %H:%i:%s') AS dt_pedido
-         FROM pedido p
-        WHERE p.id_motorista = ?
-          AND p.id_estabelecimento = ?
-          AND p.status <> 'C'
-          ${filtroJanela}
-        ORDER BY (p.status NOT IN ('F','C')) DESC, p.dt_pedido DESC`,
-      params
-    );
-
-    // Totais do turno
-    const concluidas = entregas.filter((e) => e.status === "F");
-    const andamento = entregas.filter((e) => e.status !== "F");
-    const valorBruto = concluidas.reduce((s, e) => s + Number(e.vl_entrega || 0), 0);
-    const desconto = Number((valorBruto * 0.02).toFixed(2));
-    const valorLiquido = Number((valorBruto - desconto).toFixed(2));
-
-    // Converte vl_* para Number (MySQL pode devolver como string)
-    const entregasNorm = entregas.map((e) => ({
-      ...e,
-      vl_entrega: Number(e.vl_entrega || 0),
-      vl_total: Number(e.vl_total || 0),
-      troco: Number(e.troco || 0),
-    }));
-
-    return res.status(200).json({
-      motorista,
-      estabelecimento,
-      turno: {
-        janela,
-        qtd_entregas_concluidas: concluidas.length,
-        qtd_entregas_andamento: andamento.length,
-        valor_bruto_turno: valorBruto,
-        valor_desconto_turno: desconto,
-        valor_liquido_turno: valorLiquido,
-      },
-      entregas: entregasNorm,   // <- lido pelo MotoboyHome e pela nova aba
-    });
-  } catch (err) {
-    console.error("Erro /motoboy/meu-perfil:", err);
-    return res.status(500).json({ error: "Erro ao carregar perfil do motoboy." });
-  }
-});
 
 app.get("/geocode/endereco-exato", async function (req, res) {
     try {
