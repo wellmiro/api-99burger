@@ -5826,6 +5826,30 @@ app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, re
     }
 });
 
+// Histórico: repasses já pagos ao motoboy (baixa manual ou automática) da loja do usuário logado
+app.get('/motoboys/repasses-pagos', token.ValidateJWT, async (req, res) => {
+    try {
+        const id_estabelecimento = req.id_estabelecimento;
+        if (!id_estabelecimento) {
+            return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
+        }
+        const rows = await executeQuery(
+            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista
+               FROM motoboy_repasse r
+               INNER JOIN motorista m ON m.id_motorista = r.id_motorista
+               LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
+              WHERE r.id_estabelecimento = ? AND r.status = 'PAGO'
+              ORDER BY r.id_repasse DESC
+              LIMIT 90`,
+            [id_estabelecimento]
+        );
+        return res.status(200).json(rows);
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro ao listar repasses pagos:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
 // ===================================================================================
 // MÓDULO MOTOBOY (perfil do motoboy logado)
 //   GET   /motoboy/meu-perfil     dados do motoboy + resumo e pedidos do turno atual
