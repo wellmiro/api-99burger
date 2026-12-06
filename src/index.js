@@ -15,7 +15,7 @@ app.use(express.json());
 // O CORS configurado assim está perfeito para aceitar conexões do seu Portal e App
 app.use(cors({
     origin: '*',
-    methods: ["GET", "POST", "PUT", "DELETE"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true
 }));
@@ -5721,7 +5721,269 @@ app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, re
     }
 });
 
+// ===================================================================================
+// MÓDULO MOTOBOY (perfil do motoboy logado)
+//   GET   /motoboy/meu-perfil     dados do motoboy + resumo e pedidos do turno atual
+//   PATCH /motoboy/status         { status_trabalho: 'online' | 'offline' }
+//   PATCH /motoboy/chave-pix      { chave_pix, tipo_chave? }  (tipo_chave: CPF | CELULAR | EMAIL | ALEATORIA)
+//   GET   /motoboy/meus-repasses  últimos 30 repasses do motoboy
+// Todas filtram só pelo motorista vinculado ao usuário do token (motorista.id_usuario = req.id_usuario).
+// Reaproveita: executeQuery, getMotoristaDoToken, carregarHorariosSemana, dadosTurno,
+//              obterColunas, emCentavos/deCentavos e REPASSE_MOTOBOY_DESCONTO_PERCENTUAL.
+// dt_pedido é tratado como horário LOCAL da loja (mesma convenção da rotina de repasse).
+// ===================================================================================
+const MOTOBOY_SEM_VINCULO = { error: "Nenhum motoboy vinculado a este usuário." };
+
+function mbPad(n) { return String(n).padStart(2, "0"); }
+// Date "relógio da loja" (campos UTC) -> 'YYYY-MM-DD HH:MM:SS'
+function mbParaMysql(d) {
+    return `${d.getUTCFullYear()}-${mbPad(d.getUTCMonth() + 1)}-${mbPad(d.getUTCDate())} ` +
+           `${mbPad(d.getUTCHours())}:${mbPad(d.getUTCMinutes())}:${mbPad(d.getUTCSeconds())}`;
+}
+function mbParaHM(d) { return `${mbPad(d.getUTCHours())}:${mbPad(d.getUTCMinutes())}`; }
+
+// Janela [ini, fim) do turno atual no relógio da loja, respeitando virada de madrugada.
+// 1) turno de ontem que cruza a meia-noite e ainda está aberto
+// 2) turno de hoje, se já abriu (depois de fechar continua mostrando o turno que acabou)
+// 3) hoje ainda não abriu: mostra o último turno de ontem (se houve); senão o de hoje
+// 4) sem horário cadastrado: o dia corrente da loja
+function janelaDoTurnoMotoboy(semana, fusoCidade) {
+    const f = Number(fusoCidade);
+    const fuso = Number.isFinite(f) ? f : -3;
+    const agora = new Date(Date.now() + fuso * 3600000);
+    const base = Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth(), agora.getUTCDate());
+    const hoje = agora.getUTCDay();
+
+    const monta = (diaBase, dia) => {
+        const t = dadosTurno(dia);
+        if (!t) return null;
+        const ini = diaBase + t.abre * 1000;
+        const fim = diaBase + t.fecha * 1000 + (t.cruza ? 86400000 : 0);
+        return { ini: new Date(ini), fim: new Date(fim), definido: true };
+    };
+
+    const jOntem = monta(base - 86400000, semana[(hoje + 6) % 7]);
+    if (jOntem && agora >= jOntem.ini && agora < jOntem.fim) return jOntem;
+
+    const jHoje = monta(base, semana[hoje]);
+    if (jHoje && agora >= jHoje.ini) return jHoje;
+    if (jOntem) return jOntem;
+    if (jHoje) return jHoje;
+
+    return { ini: new Date(base), fim: new Date(base + 86400000), definido: false };
+}
+
+// Normaliza a chave Pix. tipo (opcional) resolve a ambiguidade CPF x celular de 11 dígitos.
+function normalizarChavePixMotoboy(raw, tipo) {
+    const v = String(raw || "").trim();
+    if (!v) return null;
+    const t = String(tipo || "").toUpperCase();
+
+    if (v.includes("@")) return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v.toLowerCase() : null;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) return v.toLowerCase();
+    if (/[a-z]/i.test(v)) return null;
+
+    const d = v.replace(/\D/g, "");
+    if (t === "EMAIL" || t === "ALEATORIA") return null; // tipo declarado não bate com o conteúdo
+
+    if (d.length === 11) {
+        if (t === "CELULAR") return `+55${d}`;
+        if (t === "CPF") return cpfValido(d) ? d : null;
+        return cpfValido(d) ? d : `+55${d}`; // sem tipo: CPF válido vira CPF, senão celular
+    }
+    if (d.length === 14) return t === "CELULAR" ? null : d;
+    if (d.length === 10) return t === "CPF" ? null : `+55${d}`;
+    if ((d.length === 12 || d.length === 13) && d.startsWith("55")) return t === "CPF" ? null : `+${d}`;
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// GET /motoboy/meu-perfil
+// ---------------------------------------------------------------------------
+app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
+    try {
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        const u = await executeQuery("SELECT nome FROM usuario WHERE id_usuario = ? LIMIT 1", [req.id_usuario]);
+        const lojaRows = await executeQuery(
+            `SELECT nome, latitude, longitude, fuso_horario_cidade, horario_abertura, horario_fechamento
+               FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1`,
+            [mot.id_estabelecimento]
+        );
+        const loja = lojaRows[0] || {};
+
+        const semana = await carregarHorariosSemana(mot.id_estabelecimento, loja.horario_abertura, loja.horario_fechamento);
+        const jan = janelaDoTurnoMotoboy(semana, loja.fuso_horario_cidade);
+
+        const pedidos = await executeQuery(
+            `SELECT id_pedido, nome_cliente, endereco_entrega, fone_cliente, vl_entrega, vl_total,
+                    forma_pagamento, status, id_repasse_motoboy,
+                    DATE_FORMAT(dt_pedido, '%Y-%m-%d %H:%i:%s') AS dt_pedido
+               FROM pedido
+              WHERE id_motorista = ? AND id_estabelecimento = ?
+                AND COALESCE(status, '') NOT IN ('C', 'W')
+                AND dt_pedido >= ? AND dt_pedido < ?
+              ORDER BY pedido.dt_pedido DESC`,
+            [mot.id_motorista, mot.id_estabelecimento, mbParaMysql(jan.ini), mbParaMysql(jan.fim)]
+        );
+
+        const concluidas = pedidos.filter((p) => p.status === "F");
+        const andamento = pedidos.filter((p) => p.status !== "F");
+
+        const pct = REPASSE_MOTOBOY_DESCONTO_VALIDO ? REPASSE_MOTOBOY_DESCONTO_PERCENTUAL : 2;
+        const bruto = deCentavos(concluidas.reduce((s, p) => s + emCentavos(p.vl_entrega), 0));
+        const desconto = Number((bruto * (pct / 100)).toFixed(2));
+        const liquido = Number((bruto - desconto).toFixed(2));
+
+        return res.status(200).json({
+            motorista: {
+                id_motorista: mot.id_motorista,
+                nome: (u[0] && u[0].nome) || "",
+                placa: mot.placa || null,
+                modelo_moto: mot.modelo_moto || null,
+                chave_pix: mot.chave_pix || null,
+                telefone: mot.telefone || null,
+                status_trabalho: mot.status_trabalho,
+                modo_cobranca: mot.modo_cobranca,
+                valor_km: num(mot.valor_km),
+                valor_fixo: num(mot.valor_fixo),
+                usa_zonas: !!mot.usa_zonas
+            },
+            estabelecimento: {
+                nome: loja.nome || "",
+                latitude: loja.latitude ?? null,
+                longitude: loja.longitude ?? null
+            },
+            turno: {
+                janela: jan.definido ? { inicio: mbParaHM(jan.ini), fim: mbParaHM(jan.fim) } : null,
+                qtd_concluidas: concluidas.length,
+                qtd_andamento: andamento.length,
+                valor_bruto: bruto,
+                valor_desconto: desconto,
+                valor_liquido: liquido,
+                desconto_percentual: pct,
+                // aliases dos nomes da 1ª versão do módulo (pode remover se o front usa só os de cima)
+                qtd_entregas_concluidas: concluidas.length,
+                qtd_entregas_andamento: andamento.length,
+                valor_bruto_turno: bruto,
+                valor_desconto_turno: desconto,
+                valor_liquido_turno: liquido
+            },
+            pedidos: pedidos.map((p) => ({
+                id_pedido: p.id_pedido,
+                nome_cliente: p.nome_cliente,
+                endereco_entrega: p.endereco_entrega,
+                fone_cliente: p.fone_cliente,
+                vl_entrega: Number(p.vl_entrega || 0),
+                vl_total: Number(p.vl_total || 0),
+                forma_pagamento: p.forma_pagamento,
+                status: p.status,
+                dt_pedido: p.dt_pedido,
+                repassado: !!p.id_repasse_motoboy
+            }))
+        });
+    } catch (e) {
+        console.error("GET /motoboy/meu-perfil:", e.message);
+        return res.status(500).json({ error: "Erro ao carregar o perfil do motoboy." });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /motoboy/status  { status_trabalho: 'online' | 'offline' }
+// ---------------------------------------------------------------------------
+app.patch("/motoboy/status", token.ValidateJWT, async (req, res) => {
+    try {
+        const status = String((req.body && req.body.status_trabalho) || "").toLowerCase();
+        if (!["online", "offline"].includes(status)) {
+            return res.status(400).json({ error: "status_trabalho deve ser 'online' ou 'offline'." });
+        }
+
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        await executeQuery("UPDATE motorista SET status_trabalho = ? WHERE id_motorista = ?", [status, mot.id_motorista]);
+
+        const semPix = status === "online" && !String(mot.chave_pix || "").trim();
+        return res.status(200).json({
+            ok: true,
+            status_trabalho: status,
+            aviso_sem_pix: semPix,
+            aviso: semPix
+                ? "Você está online, mas ainda não tem chave Pix cadastrada. Cadastre em Meus Repasses & Pix para receber seus pagamentos."
+                : null
+        });
+    } catch (e) {
+        console.error("PATCH /motoboy/status:", e.message);
+        return res.status(500).json({ error: "Erro ao alterar o status." });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /motoboy/chave-pix  { chave_pix, tipo_chave? }
+// ---------------------------------------------------------------------------
+app.patch("/motoboy/chave-pix", token.ValidateJWT, async (req, res) => {
+    try {
+        const body = req.body || {};
+        const chave = normalizarChavePixMotoboy(body.chave_pix, body.tipo_chave);
+        if (!chave) {
+            return res.status(400).json({
+                error: "Chave Pix inválida. Use CPF, CNPJ, celular com DDD, e-mail ou chave aleatória."
+            });
+        }
+
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        await executeQuery("UPDATE motorista SET chave_pix = ? WHERE id_motorista = ?", [chave, mot.id_motorista]);
+
+        return res.status(200).json({ ok: true, chave_pix: chave, message: "Chave Pix salva com sucesso!" });
+    } catch (e) {
+        console.error("PATCH /motoboy/chave-pix:", e.message);
+        return res.status(500).json({ error: "Erro ao salvar a chave Pix." });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// GET /motoboy/meus-repasses  (últimos 30)
+// Só seleciona colunas que existem em motoboy_repasse (algumas são opcionais).
+// ---------------------------------------------------------------------------
+app.get("/motoboy/meus-repasses", token.ValidateJWT, async (req, res) => {
+    try {
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        const cols = await obterColunas("motoboy_repasse");
+        const sel = ["id_repasse"];
+        if (cols.has("data_turno")) sel.push("DATE_FORMAT(data_turno, '%Y-%m-%d') AS data_turno");
+        if (cols.has("qtd_entregas")) sel.push("qtd_entregas");
+        else if (cols.has("qtd_pedidos")) sel.push("qtd_pedidos AS qtd_entregas");
+        ["valor_bruto", "valor_desconto", "valor_liquido", "chave_pix", "status", "erro_mensagem"]
+            .forEach((c) => { if (cols.has(c)) sel.push(c); });
+        if (cols.has("criado_em")) sel.push("criado_em");
+        if (cols.has("pago_em")) sel.push("pago_em");
+
+        const rows = await executeQuery(
+            `SELECT ${sel.join(", ")} FROM motoboy_repasse WHERE id_motorista = ? ORDER BY id_repasse DESC LIMIT 30`,
+            [mot.id_motorista]
+        );
+
+        return res.status(200).json(rows.map((r) => ({
+            ...r,
+            qtd_entregas: Number(r.qtd_entregas || 0),
+            valor_bruto: Number(r.valor_bruto || 0),
+            valor_desconto: Number(r.valor_desconto || 0),
+            valor_liquido: Number(r.valor_liquido || 0)
+        })));
+    } catch (e) {
+        console.error("GET /motoboy/meus-repasses:", e.message);
+        return res.status(500).json({ error: "Erro ao listar os repasses." });
+    }
+});
+
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
     console.log(`API 99Burger rodando na porta ${port}`);
 });
+
+//novocomit backend motoboy
