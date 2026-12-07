@@ -2255,6 +2255,12 @@ app.post('/usuarios', (req, res) => {
     });
 });
 
+// Tela inicial do painel web por função (o React lê "rota_inicial" do JWT).
+// Atendente cai direto em /pagar-motoboy; as demais funções seguem o fluxo normal (null).
+function rotaInicialPorFuncao(funcao) {
+    return String(funcao || '').trim().toLowerCase() === 'atendente' ? '/pagar-motoboy' : null;
+}
+
  app.post("/login", function (req, res) {
     const { email, senha } = req.body;
 
@@ -2298,6 +2304,7 @@ app.post('/usuarios', (req, res) => {
                         nome: usuario.nome,
                         tipo: usuario.tipo,
                         funcao: usuario.funcao || "geral",
+                        rota_inicial: rotaInicialPorFuncao(usuario.funcao),
                         id_estabelecimento: usuario.id_estabelecimento,
                         qtd_mesas: usuario.qtd_mesas
                     },
@@ -6184,6 +6191,103 @@ app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
         return res.status(200).json(lista);
     } catch (e) {
         console.error('[RepasseMotoboy] Erro ao consultar situação do Pix dos motoboys:', e);
+        return res.status(500).json({ error: e.message });
+    }
+});
+
+// ===================================================================================
+// BOTÃO "PAGAR MOTOBOY" DO PDV (Delphi)
+// GET /motoboys/botao-pagamento  (JWT) -> { exibir, motivo, ... }
+// O Delphi consulta a cada ~1 min (fora da thread principal) e mostra/esconde o botão.
+// exibir = true somente se TODAS as condições forem verdadeiras:
+//   1) loja FECHADA agora (mesma regra do cardápio digital: carregarHorariosSemana + avaliarHorarioAgora);
+//   2) nenhum pedido em aberto no turno atual (qualquer status fora de 'F'/'C'; ver nota do 'W' abaixo);
+//   3) existe repasse PENDENTE_PAGAMENTO, OU entrega finalizada ('F', vl_entrega > 0) do turno
+//      ainda sem repasse (id_repasse_motoboy IS NULL).
+// Turno atual = janelaDoTurnoMotoboy (vira a madrugada: sex 18:30-01:30 vale até 01:30 de sábado).
+// dt_pedido é horário LOCAL da loja (mesma convenção da rotina de repasse).
+// Nota do 'W' (Pix aguardando pagamento): só conta como "em aberto" dentro da validade do QR Code
+// (PIX_EXPIRA_MINUTOS + 15 min); um Pix abandonado e nunca pago não trava o botão para sempre.
+// ===================================================================================
+app.get('/motoboys/botao-pagamento', token.ValidateJWT, async (req, res) => {
+    try {
+        const id_estabelecimento = req.id_estabelecimento;
+        if (!id_estabelecimento) {
+            return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
+        }
+
+        const lojas = await executeQuery(
+            `SELECT horario_abertura, horario_fechamento, COALESCE(fuso_horario_cidade, -3) AS fuso
+               FROM estabelecimento WHERE id_estabelecimento = ?`,
+            [id_estabelecimento]
+        );
+        if (!lojas.length) {
+            return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+        }
+        const loja = lojas[0];
+        const fusoNum = Number(loja.fuso);
+        const fuso = Number.isFinite(fusoNum) ? fusoNum : -3;
+
+        const semana = await carregarHorariosSemana(id_estabelecimento, loja.horario_abertura, loja.horario_fechamento);
+
+        // 1) Loja fechada agora? (sem nenhum turno configurado na semana, não há o que pagar: fica escondido)
+        if (!semana.some(d => dadosTurno(d))) {
+            return res.status(200).json({ exibir: false, motivo: 'sem_horario_configurado' });
+        }
+        if (avaliarHorarioAgora(semana, agoraNoFuso(fuso)).aberto) {
+            return res.status(200).json({ exibir: false, motivo: 'loja_aberta' });
+        }
+
+        // 2) Pedidos em aberto no turno atual
+        const jan = janelaDoTurnoMotoboy(semana, fuso);
+        const iniTurno = mbParaMysql(jan.ini);
+        const agoraLoja = new Date(Date.now() + fuso * 3600000);
+        const minutosPix = (PIX_EXPIRA_MINUTOS > 0 ? PIX_EXPIRA_MINUTOS : 24 * 60) + 15;
+        const limitePixW = mbParaMysql(new Date(agoraLoja.getTime() - minutosPix * 60000));
+
+        const abertos = await executeQuery(
+            `SELECT COUNT(*) AS qtd
+               FROM pedido
+              WHERE id_estabelecimento = ?
+                AND dt_pedido >= ?
+                AND (COALESCE(status, '') NOT IN ('F', 'C', 'W')
+                     OR (status = 'W' AND dt_pedido >= ?))`,
+            [id_estabelecimento, iniTurno, limitePixW]
+        );
+        const pedidosAbertos = Number(abertos[0].qtd || 0);
+        if (pedidosAbertos > 0) {
+            return res.status(200).json({ exibir: false, motivo: 'pedidos_em_aberto', pedidos_abertos: pedidosAbertos });
+        }
+
+        // 3) Repasse pendente ou entregas finalizadas do turno ainda não pagas
+        const pend = await executeQuery(
+            `SELECT COUNT(*) AS qtd, COALESCE(SUM(valor_liquido), 0) AS total
+               FROM motoboy_repasse
+              WHERE id_estabelecimento = ? AND status = 'PENDENTE_PAGAMENTO'`,
+            [id_estabelecimento]
+        );
+        const sem = await executeQuery(
+            `SELECT COUNT(*) AS qtd, COALESCE(SUM(vl_entrega), 0) AS total
+               FROM pedido
+              WHERE id_estabelecimento = ? AND status = 'F' AND vl_entrega > 0
+                AND id_repasse_motoboy IS NULL AND dt_pedido >= ?`,
+            [id_estabelecimento, iniTurno]
+        );
+        const repassesPendentes = Number(pend[0].qtd || 0);
+        const entregasSemRepasse = Number(sem[0].qtd || 0);
+        const exibir = repassesPendentes > 0 || entregasSemRepasse > 0;
+
+        return res.status(200).json({
+            exibir,
+            motivo: exibir ? 'pagamento_pendente' : 'tudo_pago',
+            pedidos_abertos: 0,
+            repasses_pendentes: repassesPendentes,
+            valor_repasses_pendentes: Number(pend[0].total || 0),
+            entregas_sem_repasse: entregasSemRepasse,
+            valor_entregas_sem_repasse: Number(sem[0].total || 0)
+        });
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro em /motoboys/botao-pagamento:', e);
         return res.status(500).json({ error: e.message });
     }
 });
