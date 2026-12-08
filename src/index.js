@@ -6076,7 +6076,85 @@ app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
     }
 });
 
+// ---------------------------------------------------------------------------------------------
+// DESCONTO DO REPASSE (2%) -> LEDGER (repasse_lancamento)
+// No modo manual a loja paga o líquido ao motoboy direto no Pix, então o Mercado Pago não faz split e o
+// desconto (valor_desconto) ficaria retido no caixa da loja. Ao baixar o repasse como PAGO, o desconto vira
+// um lançamento ABERTO (sem pedido, id_pedido NULL) e o próximo Pix online (/pix/gerar) o embute no
+// application_fee via reservarCompensacao(), que lê TODO lançamento ABERTO da loja (não exige id_pedido).
+// Idempotente: um único lançamento por repasse (coluna id_repasse_motoboy + NOT EXISTS + UNIQUE).
+// ---------------------------------------------------------------------------------------------
+let estruturaLancamentoDescontoOk = false;
+async function garantirEstruturaLancamentoDesconto() {
+    if (estruturaLancamentoDescontoOk) return;
+    const cols = await executeQuery('SHOW COLUMNS FROM `repasse_lancamento`');
+    const mapa = new Map(cols.map(c => [c.Field, c]));
+
+    // 1) vínculo com o repasse do motoboy (trava contra duplicidade)
+    if (!mapa.has('id_repasse_motoboy')) {
+        await executeQuery('ALTER TABLE `repasse_lancamento` ADD COLUMN `id_repasse_motoboy` INT NULL DEFAULT NULL');
+        console.log('[Ledger] Coluna repasse_lancamento.id_repasse_motoboy criada.');
+    }
+    // UNIQUE aceita vários NULL (lançamentos normais de pedido) e barra dois lançamentos do mesmo repasse
+    try {
+        const idx = await executeQuery(`SHOW INDEX FROM \`repasse_lancamento\` WHERE Key_name = 'uq_lancamento_repasse_motoboy'`);
+        if (!idx.length) {
+            await executeQuery('ALTER TABLE `repasse_lancamento` ADD UNIQUE KEY `uq_lancamento_repasse_motoboy` (`id_repasse_motoboy`)');
+        }
+    } catch (e) {
+        console.warn('[Ledger] Não foi possível criar o UNIQUE de id_repasse_motoboy (segue só com NOT EXISTS):', e.message);
+    }
+
+    // 2) lançamento do desconto não tem pedido: id_pedido precisa aceitar NULL
+    const colPedido = mapa.get('id_pedido');
+    if (colPedido && String(colPedido.Null).toUpperCase() === 'NO') {
+        try {
+            await executeQuery(`ALTER TABLE \`repasse_lancamento\` MODIFY COLUMN \`id_pedido\` ${colPedido.Type} NULL DEFAULT NULL`);
+            console.log('[Ledger] repasse_lancamento.id_pedido agora aceita NULL.');
+        } catch (e) {
+            throw new Error(`repasse_lancamento.id_pedido não aceita NULL e o ALTER falhou: ${e.message}`);
+        }
+    }
+    estruturaLancamentoDescontoOk = true;
+}
+
+// Cria (uma única vez) o lançamento ABERTO do desconto de um repasse PAGO. Nunca lança erro.
+async function registrarDescontoRepasseNoLedger(idRepasse, idEstabelecimento) {
+    try {
+        const rows = await executeQuery(
+            `SELECT id_repasse, id_estabelecimento, id_motorista, valor_desconto, status
+               FROM motoboy_repasse
+              WHERE id_repasse = ? AND id_estabelecimento = ?`,
+            [idRepasse, idEstabelecimento]
+        );
+        if (!rows.length) return { registrado: false, motivo: 'repasse_nao_encontrado' };
+        const rep = rows[0];
+        if (String(rep.status || '').toUpperCase() !== 'PAGO') return { registrado: false, motivo: 'repasse_nao_pago' };
+
+        const desconto = deCentavos(emCentavos(rep.valor_desconto));
+        if (!(desconto > 0)) return { registrado: false, motivo: 'sem_desconto' };
+
+        await garantirEstruturaLancamentoDesconto();
+
+        const r = await executeQuery(
+            `INSERT IGNORE INTO repasse_lancamento
+                (id_estabelecimento, id_pedido, id_motorista, forma_pagamento, id_repasse_motoboy,
+                 vl_taxa_motoboy, vl_comissao, vl_motoboy_aberto, vl_comissao_aberto, status)
+             SELECT ?, NULL, ?, 'DESCONTO_MOTOBOY', ?, 0, ?, 0, ?, 'ABERTO' FROM DUAL
+              WHERE NOT EXISTS (SELECT 1 FROM repasse_lancamento WHERE id_repasse_motoboy = ?)`,
+            [rep.id_estabelecimento, rep.id_motorista || null, rep.id_repasse, desconto, desconto, rep.id_repasse]
+        );
+        const novo = r.affectedRows === 1;
+        console.log(`[Ledger] Repasse ${idRepasse}: desconto ${desconto.toFixed(2)} ${novo ? 'lançado como ABERTO' : 'já estava lançado'}`);
+        return { registrado: novo, valor: desconto };
+    } catch (e) {
+        console.error(`[Ledger] Falha ao lançar o desconto do repasse ${idRepasse}:`, e.message);
+        return { registrado: false, motivo: 'erro', erro: e.message };
+    }
+}
+
 // Baixa manual: marca como PAGO um repasse PENDENTE_PAGAMENTO da loja do usuário logado
+// e lança o desconto (valor_desconto) em repasse_lancamento para ser compensado no próximo Pix online.
 app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, res) => {
     try {
         const id_estabelecimento = req.id_estabelecimento;
@@ -6093,10 +6171,33 @@ app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, re
               WHERE id_repasse = ? AND id_estabelecimento = ? AND status = 'PENDENTE_PAGAMENTO'`,
             [idRepasse, id_estabelecimento]
         );
+
         if (!r.affectedRows) {
+            // Clique duplo / nova tentativa: se já está PAGO, só garante que o desconto está lançado (sem duplicar)
+            const atual = await executeQuery(
+                'SELECT status FROM motoboy_repasse WHERE id_repasse = ? AND id_estabelecimento = ?',
+                [idRepasse, id_estabelecimento]
+            );
+            if (atual.length && String(atual[0].status).toUpperCase() === 'PAGO') {
+                const lanc = await registrarDescontoRepasseNoLedger(idRepasse, id_estabelecimento);
+                return res.status(200).json({
+                    message: 'Repasse já estava pago.',
+                    id_repasse: idRepasse,
+                    desconto_lancado: !!lanc.registrado
+                });
+            }
             return res.status(404).json({ error: 'Repasse pendente não encontrado para este estabelecimento.' });
         }
-        return res.status(200).json({ message: 'Repasse marcado como pago.', id_repasse: idRepasse });
+
+        // Repasse já está PAGO; o lançamento nunca derruba a baixa (se falhar, um novo clique/chamada tenta de novo)
+        const lanc = await registrarDescontoRepasseNoLedger(idRepasse, id_estabelecimento);
+        return res.status(200).json({
+            message: 'Repasse marcado como pago.',
+            id_repasse: idRepasse,
+            desconto_lancado: !!lanc.registrado,
+            valor_desconto_lancado: lanc.registrado ? lanc.valor : 0,
+            ...(lanc.motivo === 'erro' ? { aviso: 'Repasse pago, mas o desconto não pôde ser lançado para compensação. Veja os logs do servidor.' } : {})
+        });
     } catch (e) {
         console.error('[RepasseMotoboy] Erro ao marcar repasse como pago:', e);
         return res.status(500).json({ error: e.message });
