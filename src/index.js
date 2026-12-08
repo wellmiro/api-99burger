@@ -2712,11 +2712,11 @@ app.get("/estabelecimentos/:slug", function (request, response) {
     const ssql = `
         SELECT *
         FROM estabelecimento
-        WHERE slug = ?
+        WHERE LOWER(TRIM(slug)) = ?
         LIMIT 1
     `;
 
-    db.query(ssql, [slug], function (err, result) {
+    db.query(ssql, [normalizarSlug(slug)], function (err, result) {
         if (err) {
             return response.status(500).json({
                 error: "Erro ao buscar estabelecimento: " + err.message
@@ -3035,9 +3035,10 @@ app.post('/pedidos/publico', async (req, res) => {
         return res.status(400).json({ error: 'Pedido inválido: há item com valor zerado. Remova-o da sacola e adicione novamente.' });
     }
 
-    if (!p.slug) {
+    if (!normalizarSlug(p.slug)) {
         return res.status(400).json({ error: 'Slug do estabelecimento é obrigatório' });
     }
+    p.slug = normalizarSlug(p.slug);
 
     if (!p.nome_cliente) {
         return res.status(400).json({ error: 'Nome do cliente é obrigatório' });
@@ -3092,8 +3093,8 @@ app.post('/pedidos/publico', async (req, res) => {
         // 1. Busca o id_estabelecimento pelo slug
         const estabelecimento = await new Promise((resolve, reject) => {
             db.query(
-                'SELECT id_estabelecimento FROM estabelecimento WHERE slug = ?',
-                [p.slug],
+                'SELECT id_estabelecimento FROM estabelecimento WHERE LOWER(TRIM(slug)) = ?',
+                [normalizarSlug(p.slug)],
                 (err, result) => {
                     if (err) return reject(err);
                     if (result.length === 0) return reject(new Error('Estabelecimento não encontrado para o slug: ' + p.slug));
@@ -3926,6 +3927,13 @@ const PIX_EXPIRA_MINUTOS = Number(process.env.PIX_EXPIRA_MINUTOS || 60);
 
 function emCentavos(v) { return Math.round((Number(v) || 0) * 100); }
 
+// Slug tolerante: ignora maiúsculas/minúsculas, espaços e barras sobrando (ex.: " Kadds-Burguers/ ")
+function normalizarSlug(s) {
+    let v = String(s ?? '');
+    try { v = decodeURIComponent(v); } catch (e) { /* mantém como veio */ }
+    return v.trim().replace(/^\/+|\/+$/g, '').trim().toLowerCase();
+}
+
 // CPF com dígito verificador (o Mercado Pago recusa o Pix inteiro se o CPF for inválido)
 function cpfValido(cpf) {
     const c = String(cpf || '').replace(/\D/g, '');
@@ -4257,7 +4265,8 @@ async function estornarPixDoPedido(pedido, id_pedido) {
 app.post("/pix/gerar", async (req, res) => {
     let reservaRef = null; // reserva do saldo devedor (ledger) feita para este Pix
     try {
-        const { id_pedido, slug, id_estabelecimento, transaction_amount, description, payer, vl_entrega } = req.body;
+        const { id_pedido, slug, id_estabelecimento, transaction_amount, description, payer, vl_entrega: vl_entrega_body } = req.body;
+        let vl_entrega = vl_entrega_body;
 
         // 🛑 Antifraude da entrega ANTES de gerar a cobrança (senão o cliente pagaria um Pix com frete errado)
         if (req.body.local_consumo !== undefined && slug && pedidoEhEntrega(req.body)) {
@@ -4270,18 +4279,39 @@ app.post("/pix/gerar", async (req, res) => {
             return res.status(400).json({ error: "Requisição de Pix inválida." });
         }
 
-        // 1. Busca dinamicamente o token da loja no banco pelo slug ou id
+        // 1. Busca a loja e o token do Mercado Pago.
+        //    O PEDIDO é a fonte da verdade (loja, valor e frete): o front não consegue trocar a loja nem o valor
+        //    para fugir da comissão (application_fee).
+        let pedidoDb = null;
+        if (id_pedido) {
+            const pr = await executeQuery(
+                'SELECT id_pedido, id_estabelecimento, vl_total, vl_entrega, status FROM pedido WHERE id_pedido = ? LIMIT 1',
+                [id_pedido]
+            );
+            if (!pr.length) return res.status(404).json({ error: "Pedido não encontrado." });
+            pedidoDb = pr[0];
+        }
+
         let tokenMP = null;
         let idEstabLoja = null;
-        if (slug || id_estabelecimento) {
-            const estab = await executeQuery(
-                "SELECT id_estabelecimento, mp_access_token FROM estabelecimento WHERE slug = ? OR id_estabelecimento = ? LIMIT 1",
-                [slug || '', id_estabelecimento || 0]
-            );
-            if (estab.length > 0 && estab[0].mp_access_token) {
-                tokenMP = estab[0].mp_access_token;
-                idEstabLoja = estab[0].id_estabelecimento;
+        const slugNorm = normalizarSlug(slug);
+        if (pedidoDb || slugNorm || id_estabelecimento) {
+            const estab = pedidoDb
+                ? await executeQuery(
+                    "SELECT id_estabelecimento, mp_access_token FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1",
+                    [pedidoDb.id_estabelecimento]
+                )
+                : await executeQuery(
+                    "SELECT id_estabelecimento, mp_access_token FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? OR id_estabelecimento = ? LIMIT 1",
+                    [slugNorm, id_estabelecimento || 0]
+                );
+            // Loja informada mas inexistente: NÃO cai no token da plataforma (o Pix sairia sem comissão e na conta errada)
+            if (estab.length === 0) {
+                console.warn(`[PIX] Estabelecimento não encontrado (pedido=${id_pedido || '-'} slug="${slug || ''}" id=${id_estabelecimento || '-'})`);
+                return res.status(404).json({ error: "Estabelecimento não encontrado." });
             }
+            idEstabLoja = estab[0].id_estabelecimento;
+            if (estab[0].mp_access_token) tokenMP = estab[0].mp_access_token;
         }
 
         // 2. Se a loja ainda não tiver token no banco, usa o .env como plano B
@@ -4317,7 +4347,15 @@ app.post("/pix/gerar", async (req, res) => {
 
         // 4. Monta o pagamento e calcula a taxa da plataforma
         // Arredonda em centavos: 24.99 + 15 no JS dá 39.989999999999995 e o Mercado Pago recusa mais de 2 casas decimais
-        const valor = deCentavos(emCentavos(transaction_amount));
+        let valor = deCentavos(emCentavos(transaction_amount));
+        if (pedidoDb) {
+            const valorPedido = deCentavos(emCentavos(pedidoDb.vl_total));
+            if (Math.abs(valor - valorPedido) > 0.01) {
+                console.warn(`[PIX] Pedido ${id_pedido}: valor enviado pelo front (${valor.toFixed(2)}) diferente do pedido (${valorPedido.toFixed(2)}). Usando o do pedido.`);
+            }
+            valor = valorPedido;
+            vl_entrega = pedidoDb.vl_entrega;
+        }
         if (!valor || valor <= 0) {
             return res.status(400).json({ error: "Valor do pedido inválido." });
         }
@@ -4564,6 +4602,12 @@ async function confirmarPixEGerarNotificacao(mpPaymentId) {
 
         if (Math.abs(mp.valor - Number(pedido.vl_total)) > 0.01) {
             console.warn(`[PIX] Valor divergente no pedido #${pedido.id_pedido}: MP=${mp.valor} pedido=${pedido.vl_total}`);
+            // Pago a MENOR que o pedido: não abre na fila (evita pagar R$ 1 e levar o lanche; a comissão também sairia errada)
+            if (mp.valor + 0.01 < Number(pedido.vl_total)) {
+                console.error(`[PIX] 🚨 Pedido #${pedido.id_pedido} NÃO liberado: pago ${mp.valor} < total ${pedido.vl_total}. Conferir/estornar no Mercado Pago (payment ${mpPaymentId}).`);
+                await queryConn(conn, 'ROLLBACK');
+                return { encontrado: true, pago: false, status: 'valor_divergente', id_pedido: pedido.id_pedido };
+            }
         }
 
         // Pedido cancelado (e estornado) pelo estabelecimento: não reabre nem notifica
@@ -5040,8 +5084,8 @@ async function calcularFretePorSlug(slug, lat, lng) {
         throw erro(400, "lat e lng obrigatórios.");
 
     const est = await executeQuery(
-        "SELECT id_estabelecimento, latitude, longitude, taxa_base, preco_km FROM estabelecimento WHERE slug = ?",
-        [slug]
+        "SELECT id_estabelecimento, latitude, longitude, taxa_base, preco_km FROM estabelecimento WHERE LOWER(TRIM(slug)) = ?",
+        [normalizarSlug(slug)]
     );
     if (est.length === 0) throw erro(404, "Estabelecimento não encontrado.");
     const estab = est[0];
@@ -5130,8 +5174,8 @@ async function validarEntregaPublica(slug, p) {
         throw erro(400, "Localização da entrega obrigatória. Marque o pino no mapa antes de finalizar.");
 
     const estRows = await executeQuery(
-        "SELECT latitude, longitude FROM estabelecimento WHERE slug = ? LIMIT 1",
-        [slug]
+        "SELECT latitude, longitude FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? LIMIT 1",
+        [normalizarSlug(slug)]
     );
     if (estRows.length > 0 && estRows[0].latitude && estRows[0].longitude) {
         const distLoja = haversineMetros(Number(estRows[0].latitude), Number(estRows[0].longitude), lat, lng);
