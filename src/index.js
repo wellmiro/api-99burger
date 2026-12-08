@@ -948,6 +948,8 @@ app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (reque
                 p.dinheiro,
                 p.troco,
                 p.local_consumo,
+                p.session_id,
+                (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
                 p.endereco_entrega,
                 u.nome AS nome_login,
                 p.rota,
@@ -1122,13 +1124,15 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
     let ssql = "select p.id_pedido, p.status, date_format(p.dt_pedido, '%d/%m/%Y %H:%i:%s') as dt_pedido, ";
     ssql += "p.vl_subtotal, p.vl_entrega, p.forma_pagamento, p.vl_total, ";
     ssql += "p.numero_mesa, p.numero_pessoas, p.local_consumo, ";
+    ssql += "p.session_id, (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) as nome_motorista, ";
     ssql += "count(i.id_item) as qtd_item, p.nome_cliente ";
     ssql += "from pedido p ";
     ssql += "left join pedido_item i on i.id_pedido = p.id_pedido ";
     ssql += "where p.id_estabelecimento = ? and p.status <> 'W' " + filtro_data; 
     ssql += "group by p.id_pedido, p.status, p.forma_pagamento, p.dt_pedido, ";
     ssql += "p.vl_subtotal, p.vl_entrega, p.vl_total, p.nome_cliente, ";
-    ssql += "p.numero_mesa, p.numero_pessoas, p.local_consumo ";
+    ssql += "p.numero_mesa, p.numero_pessoas, p.local_consumo, ";
+    ssql += "p.session_id, p.id_motorista ";
     ssql += "order by p.id_pedido desc ";
 
     db.query(ssql, params, function (err, result) {
@@ -2763,6 +2767,8 @@ app.get("/pedidos", token.ValidateJWT, function (request, response) {
             p.numero_mesa,
             p.numero_pessoas,
             p.local_consumo,
+            p.session_id,
+            (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
             COUNT(i.id_item) AS qtd_item,
             p.nome_cliente
         FROM pedido p
@@ -2771,7 +2777,8 @@ app.get("/pedidos", token.ValidateJWT, function (request, response) {
         GROUP BY 
             p.id_pedido, p.status, p.forma_pagamento, p.dt_pedido,
             p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
-            p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo
+            p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
+            p.session_id, p.id_motorista
         ORDER BY p.id_pedido DESC
     `;
 
