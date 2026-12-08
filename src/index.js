@@ -327,6 +327,9 @@ async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
 
 // --- ROTAS ---
 
+// Keep-alive leve (o checkout chama de tempos em tempos para o servidor não dormir)
+app.get("/ping", function (req, res) { res.json({ ok: true, t: Date.now() }); });
+
 app.get("/versao", function (req, res) {
     const ssql = "SELECT plataforma, numero_versao FROM versao";
     db.query(ssql, function (err, result) {
@@ -3922,6 +3925,23 @@ const MINIMO_LOJISTA_CENTS = (() => {
 const PIX_EXPIRA_MINUTOS = Number(process.env.PIX_EXPIRA_MINUTOS || 60);
 
 function emCentavos(v) { return Math.round((Number(v) || 0) * 100); }
+
+// CPF com dígito verificador (o Mercado Pago recusa o Pix inteiro se o CPF for inválido)
+function cpfValido(cpf) {
+    const c = String(cpf || '').replace(/\D/g, '');
+    if (c.length !== 11 || /^(\d)\1{10}$/.test(c)) return false;
+    for (let t = 9; t < 11; t++) {
+        let soma = 0;
+        for (let i = 0; i < t; i++) soma += Number(c[i]) * (t + 1 - i);
+        const dv = ((soma * 10) % 11) % 10;
+        if (dv !== Number(c[t])) return false;
+    }
+    return true;
+}
+function emailValido(e) {
+    const v = String(e || '').trim();
+    return v.length <= 100 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(v);
+}
 function deCentavos(c) { return Number((c / 100).toFixed(2)); }
 
 // Até LIMITE => 1% | Acima do LIMITE => 2%. O Mercado Pago cobra a taxa dele do lojista, separado desta.
@@ -4275,31 +4295,29 @@ app.post("/pix/gerar", async (req, res) => {
             });
         }
 
-        // 3. Trata os dados do pagador
-        const nomeCompleto = (payer?.first_name || 'Cliente').trim();
+        // 3. Trata os dados do pagador (qualquer dado inválido é descartado: o Pix NUNCA deve falhar por isso)
+        const nomeCompleto = String(payer?.first_name || 'Cliente').replace(/[^\p{L}\s'.-]/gu, ' ').replace(/\s+/g, ' ').trim() || 'Cliente';
         const partesNome = nomeCompleto.split(" ");
-        const primeironome = partesNome[0] || 'Cliente';
-        const sobrenome = partesNome.slice(1).join(" ") || ' ';
+        const primeironome = (partesNome[0] || 'Cliente').slice(0, 40);
+        const sobrenome = (partesNome.slice(1).join(" ") || 'Cliente').slice(0, 40);
 
         const payerData = {
-            email: payer?.email || 'cliente@99burger.com',
+            email: emailValido(payer?.email) ? String(payer.email).trim() : 'cliente@99burger.com',
             first_name: primeironome,
             last_name: sobrenome
         };
 
         const cpfInformado = payer?.cpf || payer?.identification?.number;
-        if (cpfInformado) {
-            const cpfLimpo = String(cpfInformado).replace(/\D/g, "");
-            if (cpfLimpo.length === 11) {
-                payerData.identification = {
-                    type: 'CPF',
-                    number: cpfLimpo
-                };
-            }
+        if (cpfInformado && cpfValido(cpfInformado)) {
+            payerData.identification = {
+                type: 'CPF',
+                number: String(cpfInformado).replace(/\D/g, "")
+            };
         }
 
         // 4. Monta o pagamento e calcula a taxa da plataforma
-        const valor = Number(transaction_amount);
+        // Arredonda em centavos: 24.99 + 15 no JS dá 39.989999999999995 e o Mercado Pago recusa mais de 2 casas decimais
+        const valor = deCentavos(emCentavos(transaction_amount));
         if (!valor || valor <= 0) {
             return res.status(400).json({ error: "Valor do pedido inválido." });
         }
@@ -4353,17 +4371,38 @@ app.post("/pix/gerar", async (req, res) => {
         }
 
         // 5. Cria o Pix no Mercado Pago com a chave específica da lanchonete
-        const responseMP = await axios.post(
+        const chamarMP = (body) => axios.post(
             'https://api.mercadopago.com/v1/payments',
-            pagamentoBody,
+            body,
             {
+                timeout: 20000,
                 headers: {
                     'Authorization': `Bearer ${tokenMP}`,
-                    'X-Idempotency-Key': `pedido_${id_pedido}_${Date.now()}`,
+                    'X-Idempotency-Key': `pedido_${id_pedido}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
                     'Content-Type': 'application/json'
                 }
             }
         );
+
+        let responseMP;
+        try {
+            responseMP = await chamarMP(pagamentoBody);
+        } catch (e1) {
+            const st = e1.response?.status;
+            console.error(`[PIX] 1ª tentativa falhou (status=${st || 'sem resposta'}) body enviado:`, JSON.stringify(pagamentoBody), '| resposta MP:', JSON.stringify(e1.response?.data || e1.message));
+
+            // 400 com saldo devedor embutido no application_fee: devolve a reserva e tenta de novo só com a comissão do pedido
+            if (st === 400 && reservaRef && pagamentoBody.application_fee) {
+                try { await liberarCompensacoes({ reservaRef }); } catch (e) { console.error('[Ledger] Falha ao liberar reserva no retry:', e.message); }
+                reservaRef = null;
+                const baseFee = deCentavos(emCentavos(calcularTaxaPlataforma(valor)) + (SPLIT_INCLUI_TAXA_MOTOBOY ? emCentavos(Math.min(Math.max(Number(vl_entrega) || 0, 0), valor)) : 0));
+                const corpo2 = { ...pagamentoBody };
+                if (baseFee > 0) corpo2.application_fee = baseFee; else delete corpo2.application_fee;
+                responseMP = await chamarMP(corpo2);
+            } else {
+                throw e1;
+            }
+        }
 
         const paymentData = responseMP.data;
         const mp_payment_id = paymentData.id;
