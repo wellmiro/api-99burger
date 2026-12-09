@@ -2887,6 +2887,10 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
     // WhatsApp vinculado pela atendente (lista de contatos recentes): guarda só dígitos com DDI 55
     const foneNormPdv = waNormalizarTelefone(p.fone_cliente);
     const foneClientePdv = waTelefoneValido(foneNormPdv) ? foneNormPdv : null;
+    // Pedido atendido pelo WhatsApp (telefone vinculado ou origem WhatsApp) gera comissão no ledger.
+    // Sufixo aleatório: o session_id abre o histórico e o cancelamento públicos, não pode ser adivinhável.
+    const veioDoWhatsApp = !!foneClientePdv || String(p.origem || '').trim().toLowerCase() === 'whatsapp';
+    const sessionIdPdv = veioDoWhatsApp ? `wa-${crypto.randomUUID()}` : null;
 
     try {
         const agora = new Date();
@@ -2895,8 +2899,8 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
 
         const result = await executeQuery(
             `INSERT INTO pedido 
-            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, vl_comissao)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
+            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, session_id, vl_comissao)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
             [
                 p.id_usuario || req.id_usuario,
                 idEstab,
@@ -2915,7 +2919,8 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
                 p.dinheiro || 0,
                 p.troco || 0,
                 p.local_consumo || null,
-                foneClientePdv
+                foneClientePdv,
+                sessionIdPdv
             ]
         );
 
@@ -2958,6 +2963,9 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
                 saldo = await recalcularSaldoPedido(idPedido, idEstab) || saldo;
             }
         }
+
+        // Preenche vl_comissao já na criação dos pedidos de WhatsApp
+        if (sessionIdPdv) await sincronizarComissaoPedido(idPedido);
 
         // WhatsApp (resumo + Pix + link de localização): em segundo plano, nunca atrasa nem derruba o pedido
         if (foneClientePdv) {
@@ -4049,6 +4057,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     if (String(p.status || '').toUpperCase() !== 'F') return { registrado: false, motivo: 'pedido_nao_finalizado' };
 
     // Só pedido do Cardápio Digital (balcão/PDV tem session_id nulo ou vazio)
+    // Exceção: pedido do PDV vindo do WhatsApp recebe session_id 'wa-...' e também gera débito
     if (String(p.session_id || '').trim() === '') return { registrado: false, motivo: 'fora_do_cardapio_digital' };
 
     // Garante pedido.vl_comissao correto (vl_total pode ter mudado depois da criação), mesmo p/ Pix online
@@ -4701,7 +4710,8 @@ async function confirmarPixEGerarNotificacao(mpPaymentId) {
 
         // c) se não existe, o servidor cria (pedido lançado no PDV com Pix pelo WhatsApp NÃO gera notificação:
         //    a atendente já está com o pedido na mão; só o Cardápio Digital precisa desse aviso)
-        const origemPdv = !ehPedidoCardapioDigital(pedido.session_id) && pedido.id_usuario != null;
+        const ehWhatsAppPdv = String(pedido.session_id || '').startsWith('wa-');
+        const origemPdv = (ehWhatsAppPdv || !ehPedidoCardapioDigital(pedido.session_id)) && pedido.id_usuario != null;
         let criada = false;
         if (existente.length === 0 && !origemPdv) {
             const mensagem = await montarMensagemNotificacaoPedido(conn, pedido);
