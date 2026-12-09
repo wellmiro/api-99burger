@@ -2880,6 +2880,49 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
   });
 
 
+// Comissão do caixa: acha o cliente do WhatsApp quando a atendente lança sem vincular o telefone.
+// Só confirma quem mandou mensagem para a loja nas últimas WA_JANELA_COMISSAO_H horas.
+const WA_JANELA_COMISSAO_H = 6;
+async function waIdentificarClientePdv(idEstab, p) {
+    try {
+        await waTabelasProntas;
+        const contatos = await executeQuery(
+            `SELECT telefone, nome_whatsapp FROM whatsapp_contato_recente
+              WHERE id_estabelecimento = ? AND ultima_mensagem_em >= NOW() - INTERVAL ? HOUR`,
+            [idEstab, WA_JANELA_COMISSAO_H]
+        );
+        if (!contatos.length) return null;
+
+        // 1) Nome completo idêntico (2+ palavras) e único entre os contatos recentes
+        const limpar = (n) => semAcento(n).replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+        const nome = limpar(p.nome_cliente);
+        if (nome.includes(' ')) {
+            const iguais = contatos.filter(c => limpar(c.nome_whatsapp) === nome);
+            if (iguais.length === 1) return { telefone: iguais[0].telefone, motivo: 'nome' };
+        }
+
+        // 2) Mesmo endereço (com número) de um pedido anterior, cujo telefone mandou mensagem agora
+        const numero = numeroDoEndereco(p.endereco_entrega);
+        if (numero && numero !== 'sn') {
+            const chave = chaveEnderecoCompleto(p.endereco_entrega);
+            const antigos = await executeQuery(
+                `SELECT fone_cliente, endereco_entrega FROM pedido
+                  WHERE id_estabelecimento = ? AND fone_cliente IS NOT NULL AND fone_cliente <> ''
+                    AND endereco_entrega IS NOT NULL
+                  ORDER BY id_pedido DESC LIMIT 1000`,
+                [idEstab]
+            );
+            const recentes = new Set(contatos.flatMap(c => waVariantesBR(c.telefone)));
+            const achado = antigos.find(a => chaveEnderecoCompleto(a.endereco_entrega) === chave
+                && recentes.has(waNormalizarTelefone(a.fone_cliente)));
+            if (achado) return { telefone: waNormalizarTelefone(achado.fone_cliente), motivo: 'endereco' };
+        }
+    } catch (e) {
+        console.error('[Comissão] Falha ao identificar cliente do WhatsApp:', e.message);
+    }
+    return null;
+}
+
   app.post('/pedidos', token.ValidateJWT, async (req, res) => {
     const p = req.body;
     const idEstab = p.id_estabelecimento || req.id_estabelecimento;
@@ -2889,7 +2932,18 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
     const foneClientePdv = waTelefoneValido(foneNormPdv) ? foneNormPdv : null;
     // Pedido atendido pelo WhatsApp (telefone vinculado ou origem WhatsApp) gera comissão no ledger.
     // Sufixo aleatório: o session_id abre o histórico e o cancelamento públicos, não pode ser adivinhável.
-    const veioDoWhatsApp = !!foneClientePdv || String(p.origem || '').trim().toLowerCase() === 'whatsapp';
+    // Mesa / consumo no local nunca paga comissão, mesmo com telefone vinculado.
+    const consumoNoLocal = Number(p.numero_mesa) > 0 || /MESA|LOCAL/i.test(String(p.local_consumo || ''));
+    let veioDoWhatsApp = !consumoNoLocal
+        && (!!foneClientePdv || String(p.origem || '').trim().toLowerCase() === 'whatsapp');
+    // Atendente não vinculou: o servidor confere sozinho (só marca a comissão, não envia mensagem)
+    if (!consumoNoLocal && !veioDoWhatsApp) {
+        const achado = await waIdentificarClientePdv(idEstab, p);
+        if (achado) {
+            veioDoWhatsApp = true;
+            console.log(`[Comissão] Pedido do caixa reconhecido como WhatsApp por ${achado.motivo}: final ${achado.telefone.slice(-4)}`);
+        }
+    }
     const sessionIdPdv = veioDoWhatsApp ? `wa-${crypto.randomUUID()}` : null;
 
     try {
