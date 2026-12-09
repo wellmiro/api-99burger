@@ -3268,7 +3268,10 @@ const atualizarStatusPedido = async (req, res) => {
         }
 
         // 2. Atualiza o status no banco (nunca sobrescreve um pedido que acabou de ser cancelado)
-        const travaCancelado = status === 'C' ? '' : " AND status <> 'C'";
+        // Na finalização também exige status <> 'F': se balcão e motoboy finalizarem juntos,
+        // só um passa e o estoque/ledger/WhatsApp não rodam em dobro.
+        const travaCancelado = status === 'C' ? ''
+            : " AND status <> 'C'" + (status === 'F' ? " AND COALESCE(status, '') <> 'F'" : '');
         let upd;
         if (mpStatusNovo) {
             upd = await executeQuery(
@@ -3282,6 +3285,15 @@ const atualizarStatusPedido = async (req, res) => {
             );
         }
         if (upd.affectedRows === 0) {
+            if (status === 'F') {
+                const atual = await executeQuery(
+                    "SELECT status FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?",
+                    [id_pedido, id_estabelecimento]
+                );
+                if (atual[0] && atual[0].status === 'F') {
+                    return res.json({ sucesso: true, message: "Status já estava atualizado." });
+                }
+            }
             return res.status(409).json({ error: "Pedido cancelado. Não é possível alterar o status." });
         }
 
@@ -4024,7 +4036,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
 
     const rows = await executeQuery(
         `SELECT p.id_pedido, p.id_estabelecimento, p.status, p.forma_pagamento, p.vl_total, p.vl_entrega,
-                p.local_consumo, p.session_id, p.mp_payment_id, p.placa, e.mp_access_token
+                p.local_consumo, p.session_id, p.mp_payment_id, p.placa, p.id_motorista, e.mp_access_token
            FROM pedido p
            INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
           WHERE p.id_pedido = ? ${filtroEstab}`,
@@ -4055,8 +4067,8 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     const comissao = calcularTaxaPlataforma(p.vl_total);
     if (taxaMotoboy + comissao <= 0) return { registrado: false, motivo: 'valor_zerado' };
 
-    let idMotorista = null;
-    if (p.placa) {
+    let idMotorista = p.id_motorista || null;
+    if (!idMotorista && p.placa) {
         try {
             const m = await executeQuery('SELECT id_motorista FROM motorista WHERE placa = ? LIMIT 1', [p.placa]);
             idMotorista = m.length ? m[0].id_motorista : null;
@@ -6742,6 +6754,49 @@ app.patch("/motoboy/chave-pix", token.ValidateJWT, async (req, res) => {
     } catch (e) {
         console.error("PATCH /motoboy/chave-pix:", e.message);
         return res.status(500).json({ error: "Erro ao salvar a chave Pix." });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// PATCH /motoboy/entregas/:id_pedido/finalizar
+// O motoboy dá baixa na própria entrega. Confere se o pedido é dele e reaproveita
+// atualizarStatusPedido (estoque, ledger de repasse e WhatsApp, igual ao balcão).
+// "Não é seu" responde 404: o front desloga o usuário em 401/403.
+// ---------------------------------------------------------------------------
+app.patch("/motoboy/entregas/:id_pedido/finalizar", token.ValidateJWT, async (req, res) => {
+    try {
+        const idPedido = Number(req.params.id_pedido);
+        if (!Number.isInteger(idPedido) || idPedido <= 0) {
+            return res.status(400).json({ error: "Pedido inválido." });
+        }
+
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        const rows = await executeQuery(
+            `SELECT status FROM pedido
+              WHERE id_pedido = ? AND id_motorista = ? AND id_estabelecimento = ? LIMIT 1`,
+            [idPedido, mot.id_motorista, mot.id_estabelecimento]
+        );
+        if (!rows.length) {
+            return res.status(404).json({ error: "Pedido não encontrado nas suas entregas." });
+        }
+
+        const atual = String(rows[0].status || "").toUpperCase();
+        if (atual === "C") {
+            return res.status(409).json({ error: "Este pedido foi cancelado." });
+        }
+        if (atual === "W" || atual === "AGUARDANDO") {
+            return res.status(409).json({ error: "Pedido aguardando pagamento. Fale com o balcão." });
+        }
+
+        req.params.id_pedido = idPedido;
+        req.id_estabelecimento = mot.id_estabelecimento;
+        req.body = { status: "F" };
+        return atualizarStatusPedido(req, res);
+    } catch (e) {
+        console.error("PATCH /motoboy/entregas/finalizar:", e.message);
+        return res.status(500).json({ error: "Erro ao finalizar a entrega." });
     }
 });
 
