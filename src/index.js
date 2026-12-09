@@ -7907,6 +7907,9 @@ async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
 // ----------------------------------------------------------------------------------
 // AVISOS DE STATUS (P = Em Produção, E = Saiu para entrega, F = Finalizado)
 // ----------------------------------------------------------------------------------
+// Link público de acompanhamento ao vivo (enviado quando o pedido sai para entrega)
+const RASTREIO_URL_BASE = String(process.env.RASTREIO_URL_BASE || 'https://cardapio-cliente.vercel.app/rastrear').replace(/\/+$/, '');
+
 async function waNotificarStatus(idEstab, idPedido, status) {
     try {
         if (!['P', 'E', 'F'].includes(status)) return;
@@ -7941,7 +7944,8 @@ async function waNotificarStatus(idEstab, idPedido, status) {
                 const moto = String(p.nome_motorista || '').trim().split(/\s+/)[0];
                 texto = `🛵 *Pedido #${p.id_pedido} saiu para entrega!*\n` +
                     (moto ? `Seu motoboy é o(a) *${moto}*. ` : '') +
-                    'Fique de olho, já já ele chega aí!';
+                    'Fique de olho, já já ele chega aí!\n\n' +
+                    `📍 Acompanhe ao vivo no mapa:\n${RASTREIO_URL_BASE}/${p.id_pedido}`;
             }
         } else {
             texto = `✅ *Pedido #${p.id_pedido} finalizado!*\nObrigado pela preferência${saudacao}! Volte sempre. 🍔❤️`;
@@ -8082,6 +8086,233 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
     }
 });
 
+
+// ================================================================
+// RASTREAMENTO AO VIVO DO MOTOBOY (estilo Uber)
+//   - motoboy_localizacao: ÚLTIMA posição GPS de cada motoboy (1 linha por motoboy)
+//   - POST /motoboy/localizacao            (JWT)  painel do motoboy envia a posição
+//   - GET  /pedidos/publico/:id/rastrear   (pública) cliente acompanha o pedido
+// Privacidade: pedido finalizado ('F'), cancelado ('C'), inexistente, fora de
+// andamento ou com mais de 12h devolve só { expirado: true, status } — sem posição.
+// ================================================================
+const RASTREIO_STATUS_ATIVOS = ['E', 'P', 'A'];
+// Só mostra a posição do motoboy enquanto ele está de fato em rota ('E').
+// Para mostrar também em 'P'/'A', troque para ['E', 'P', 'A'].
+const RASTREIO_STATUS_COM_MOTOBOY = ['E'];
+const RASTREIO_VALIDADE_PEDIDO_MS = 12 * 60 * 60 * 1000;   // mesma janela do link de localização
+const RASTREIO_POSICAO_VELHA_SEG = 180;                    // sem GPS há 3 min -> posicao_desatualizada
+const RASTREIO_LIMITE_POR_MIN = 120;                       // consultas/min por pedido (polling a cada 5-8s cabe folgado)
+const MOTOBOY_LOC_INTERVALO_MIN_MS = 1500;                 // ignora envios mais rápidos que isso
+
+async function criarTabelaMotoboyLocalizacao() {
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS motoboy_localizacao (
+            id_motorista INT NOT NULL PRIMARY KEY,
+            id_usuario INT NULL,
+            id_estabelecimento INT NULL,
+            latitude DECIMAL(10,7) NOT NULL,
+            longitude DECIMAL(10,7) NOT NULL,
+            precisao_m FLOAT NULL,
+            velocidade_ms FLOAT NULL,
+            rumo_graus FLOAT NULL,
+            atualizado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            KEY idx_motoboy_loc_usuario (id_usuario),
+            KEY idx_motoboy_loc_atualizado (atualizado_em)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+}
+const motoboyLocTabelaPronta = criarTabelaMotoboyLocalizacao().then(() => true).catch((e) => {
+    console.error('[Rastreio] Falha ao criar tabela motoboy_localizacao:', e.message);
+    return false;
+});
+
+// Higiene de privacidade: posição parada há mais de 24h não fica guardada
+setInterval(async () => {
+    try {
+        if (!(await motoboyLocTabelaPronta)) return;
+        await executeQuery('DELETE FROM motoboy_localizacao WHERE atualizado_em < (NOW() - INTERVAL 1 DAY)');
+    } catch (e) {
+        console.warn('[Rastreio] Limpeza de posições antigas falhou:', e.message);
+    }
+}, 60 * 60 * 1000).unref();
+
+function numOpcional(v, min, max) {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min && n <= max ? n : null;
+}
+
+// Motoboy (logado) envia a posição atual. Body: { latitude, longitude, precisao?, velocidade?, rumo? }
+const motoboyLocUltimoEnvio = new Map();   // id_motorista -> timestamp
+app.post('/motoboy/localizacao', token.ValidateJWT, async (req, res) => {
+    try {
+        const mot = await getMotoristaDoToken(req);
+        if (!mot) return res.status(404).json(MOTOBOY_SEM_VINCULO);
+
+        const b = req.body || {};
+        const lat = b.latitude !== undefined ? b.latitude : b.lat;
+        const lng = b.longitude !== undefined ? b.longitude : b.lng;
+        const c = (lat === null || lat === undefined || lng === null || lng === undefined) ? null : coordsValidas(lat, lng);
+        if (!c) return res.status(400).json({ error: 'Localização inválida.' });
+
+        if (!(await motoboyLocTabelaPronta)) {
+            return res.status(503).json({ error: 'Rastreamento indisponível no momento.' });
+        }
+
+        // Freio: envios muito colados são descartados (não é erro para o app)
+        const agora = Date.now();
+        const ultimo = motoboyLocUltimoEnvio.get(mot.id_motorista) || 0;
+        if (agora - ultimo < MOTOBOY_LOC_INTERVALO_MIN_MS) return res.json({ ok: true, ignorado: 'muito_rapido' });
+        motoboyLocUltimoEnvio.set(mot.id_motorista, agora);
+        if (motoboyLocUltimoEnvio.size > 2000) motoboyLocUltimoEnvio.clear();
+
+        // Offline e sem entrega em andamento: não guarda a posição (e apaga a que existir)
+        if (String(mot.status_trabalho || '').toLowerCase() !== 'online') {
+            const emRota = await executeQuery(
+                "SELECT 1 FROM pedido WHERE id_motorista = ? AND status = 'E' LIMIT 1",
+                [mot.id_motorista]
+            );
+            if (!emRota.length) {
+                await executeQuery('DELETE FROM motoboy_localizacao WHERE id_motorista = ?', [mot.id_motorista]);
+                return res.json({ ok: true, ignorado: 'offline' });
+            }
+        }
+
+        await executeQuery(
+            `INSERT INTO motoboy_localizacao
+                (id_motorista, id_usuario, id_estabelecimento, latitude, longitude, precisao_m, velocidade_ms, rumo_graus, atualizado_em)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
+             ON DUPLICATE KEY UPDATE
+                id_usuario = VALUES(id_usuario),
+                id_estabelecimento = VALUES(id_estabelecimento),
+                latitude = VALUES(latitude),
+                longitude = VALUES(longitude),
+                precisao_m = VALUES(precisao_m),
+                velocidade_ms = VALUES(velocidade_ms),
+                rumo_graus = VALUES(rumo_graus),
+                atualizado_em = NOW()`,
+            [
+                mot.id_motorista,
+                req.id_usuario || mot.id_usuario || null,
+                mot.id_estabelecimento || null,
+                c.lat,
+                c.lng,
+                numOpcional(b.precisao !== undefined ? b.precisao : b.accuracy, 0, 100000),
+                numOpcional(b.velocidade !== undefined ? b.velocidade : b.speed, 0, 200),
+                numOpcional(b.rumo !== undefined ? b.rumo : b.heading, 0, 360),
+            ]
+        );
+        return res.json({ ok: true });
+    } catch (e) {
+        console.error('[Rastreio] Erro em POST /motoboy/localizacao:', e.message);
+        return res.status(500).json({ error: 'Erro ao salvar a localização.' });
+    }
+});
+
+// Cliente acompanha o pedido (link do WhatsApp). Pública, sem JWT.
+const rastreioLimite = new Map();   // id_pedido -> [timestamps]
+app.get('/pedidos/publico/:id/rastrear', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const idPedido = parseInt(req.params.id, 10);
+        if (!Number.isInteger(idPedido) || idPedido <= 0) return res.json({ expirado: true, status: null });
+
+        const agora = Date.now();
+        const recentes = (rastreioLimite.get(idPedido) || []).filter((t) => agora - t < 60 * 1000);
+        if (recentes.length >= RASTREIO_LIMITE_POR_MIN) {
+            return res.status(429).json({ error: 'Muitas consultas. Aguarde um instante.' });
+        }
+        recentes.push(agora);
+        rastreioLimite.set(idPedido, recentes);
+        if (rastreioLimite.size > 5000) rastreioLimite.clear();
+
+        const rows = await executeQuery(
+            `SELECT p.id_pedido, p.status, p.id_motorista, p.id_estabelecimento, p.rota,
+                    (p.dt_pedido >= ?) AS recente
+               FROM pedido p
+              WHERE p.id_pedido = ?
+              LIMIT 1`,
+            [waBrasiliaTexto(-RASTREIO_VALIDADE_PEDIDO_MS), idPedido]
+        );
+
+        // Inexistente, finalizado, cancelado, fora de andamento ou velho demais: corta o mapa na hora
+        if (!rows.length) return res.json({ expirado: true, status: null });
+        const p = rows[0];
+        if (!RASTREIO_STATUS_ATIVOS.includes(p.status) || !Number(p.recente)) {
+            return res.json({ expirado: true, status: p.status || null });
+        }
+
+        const destino = coordsDaRota(p.rota);   // pino enviado pelo cliente / coordenadas gravadas no pedido
+        const resposta = {
+            expirado: false,
+            status: p.status,
+            motoboy_nome: null,
+            motoboy_lat: null,
+            motoboy_lng: null,
+            motoboy_rumo: null,
+            atualizado_em: null,
+            segundos_desde_atualizacao: null,
+            posicao_desatualizada: false,
+            destino_lat: destino ? destino.lat : null,
+            destino_lng: destino ? destino.lng : null,
+            outra_entrega_na_frente: false,
+        };
+
+        if (p.id_motorista && RASTREIO_STATUS_COM_MOTOBOY.includes(p.status)) {
+            // Só o primeiro nome do motoboy
+            const nomeRows = await executeQuery(
+                `SELECT u.nome FROM motorista m
+                   LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
+                  WHERE m.id_motorista = ? LIMIT 1`,
+                [p.id_motorista]
+            );
+            const nome = String((nomeRows[0] && nomeRows[0].nome) || '').trim().split(/\s+/)[0];
+            resposta.motoboy_nome = nome || null;
+
+            if (await motoboyLocTabelaPronta) {
+                const loc = await executeQuery(
+                    `SELECT latitude, longitude, rumo_graus,
+                            UNIX_TIMESTAMP(atualizado_em) AS ts,
+                            TIMESTAMPDIFF(SECOND, atualizado_em, NOW()) AS seg
+                       FROM motoboy_localizacao
+                      WHERE id_motorista = ? LIMIT 1`,
+                    [p.id_motorista]
+                );
+                const c = loc.length ? coordsValidas(loc[0].latitude, loc[0].longitude) : null;
+                if (c) {
+                    const seg = Math.max(0, Number(loc[0].seg) || 0);
+                    resposta.motoboy_lat = c.lat;
+                    resposta.motoboy_lng = c.lng;
+                    resposta.motoboy_rumo = loc[0].rumo_graus == null ? null : Number(loc[0].rumo_graus);
+                    resposta.atualizado_em = new Date(Number(loc[0].ts) * 1000).toISOString();
+                    resposta.segundos_desde_atualizacao = seg;
+                    resposta.posicao_desatualizada = seg > RASTREIO_POSICAO_VELHA_SEG;
+                }
+            }
+
+            // Motoboy tem outro pedido mais antigo ainda em rota ('E')?
+            const fila = await executeQuery(
+                `SELECT 1
+                   FROM pedido o
+                   INNER JOIN pedido p ON p.id_pedido = ?
+                  WHERE o.id_motorista = p.id_motorista
+                    AND o.id_estabelecimento = p.id_estabelecimento
+                    AND o.status = 'E'
+                    AND o.id_pedido <> p.id_pedido
+                    AND (o.dt_pedido < p.dt_pedido OR (o.dt_pedido = p.dt_pedido AND o.id_pedido < p.id_pedido))
+                  LIMIT 1`,
+                [idPedido]
+            );
+            resposta.outra_entrega_na_frente = fila.length > 0;
+        }
+
+        return res.json(resposta);
+    } catch (e) {
+        console.error('[Rastreio] Erro em GET /pedidos/publico/:id/rastrear:', e.message);
+        return res.status(500).json({ error: 'Erro ao consultar o rastreamento.' });
+    }
+});
+// ================== FIM RASTREAMENTO AO VIVO ==================
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
