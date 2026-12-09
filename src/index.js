@@ -8004,14 +8004,26 @@ app.post('/whatsapp/publico/:slug/desconectar', waGuardaPareamento, async (req, 
 app.get('/whatsapp/contatos-recentes', token.ValidateJWT, async (req, res) => {
     try {
         await waTabelasProntas;
+        const idEstab = Number(req.id_estabelecimento);
         const rows = await executeQuery(
             `SELECT telefone, nome_whatsapp, ultima_mensagem_em
                FROM whatsapp_contato_recente
               WHERE id_estabelecimento = ?
               ORDER BY ultima_mensagem_em DESC
               LIMIT 15`,
-            [req.id_estabelecimento]
+            [idEstab]
         );
+
+        // DIAGNOSTICO (pode remover depois): mostra no log do Render o que a rota enxergou
+        console.log(`[WhatsApp] contatos-recentes: token estab=${JSON.stringify(req.id_estabelecimento)} (${typeof req.id_estabelecimento}) -> ${rows.length} contato(s)`);
+        if (rows.length === 0) {
+            const geral = await executeQuery(
+                'SELECT id_estabelecimento, COUNT(*) AS total FROM whatsapp_contato_recente GROUP BY id_estabelecimento'
+            );
+            console.log('[WhatsApp] contatos-recentes: tabela por estabelecimento =', JSON.stringify(geral));
+        }
+
+        res.set('Cache-Control', 'no-store');
         return res.json(rows);
     } catch (e) {
         console.error('[WhatsApp] Erro ao listar contatos recentes:', e.message);
