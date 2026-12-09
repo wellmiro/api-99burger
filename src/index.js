@@ -2884,6 +2884,9 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
     const p = req.body;
     const idEstab = p.id_estabelecimento || req.id_estabelecimento;
     const vlTotal = Math.max(0, Number(p.vl_total) || 0);
+    // WhatsApp vinculado pela atendente (lista de contatos recentes): guarda só dígitos com DDI 55
+    const foneNormPdv = waNormalizarTelefone(p.fone_cliente);
+    const foneClientePdv = waTelefoneValido(foneNormPdv) ? foneNormPdv : null;
 
     try {
         const agora = new Date();
@@ -2892,8 +2895,8 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
 
         const result = await executeQuery(
             `INSERT INTO pedido 
-            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, vl_comissao)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
+            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, vl_comissao)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
             [
                 p.id_usuario || req.id_usuario,
                 idEstab,
@@ -2911,7 +2914,8 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
                 p.observacao || null,
                 p.dinheiro || 0,
                 p.troco || 0,
-                p.local_consumo || null
+                p.local_consumo || null,
+                foneClientePdv
             ]
         );
 
@@ -2953,6 +2957,15 @@ app.put("/impressora", token.ValidateJWT, (req, res) => {
                 );
                 saldo = await recalcularSaldoPedido(idPedido, idEstab) || saldo;
             }
+        }
+
+        // WhatsApp (resumo + Pix + link de localização): em segundo plano, nunca atrasa nem derruba o pedido
+        if (foneClientePdv) {
+            const querPix = [p.gerar_pix_online, p.pix_online].some(v => v === true || v === 1 || v === '1' || String(v).toLowerCase() === 'true');
+            setImmediate(() => {
+                waEnviarPedidoPdv(idEstab, idPedido, { gerarPix: querPix })
+                    .catch(e => console.error('[WhatsApp] Falha ao enviar pedido do PDV:', e.message));
+            });
         }
 
         return res.status(201).json({
@@ -3330,6 +3343,10 @@ const atualizarStatusPedido = async (req, res) => {
                 console.error("[Baixa de estoque] ERRO ao dar baixa:", stockError.message);
             }
         }
+
+        // Aviso automático no WhatsApp do cliente (P / E / F), em segundo plano
+        waNotificarStatus(id_estabelecimento, id_pedido, status)
+            .catch(e => console.error('[WhatsApp] Falha ao avisar status:', e.message));
 
         return res.json({ sucesso: true, message: "Status do pedido atualizado com sucesso!", repasse });
 
@@ -3977,9 +3994,9 @@ function ehPedidoCardapioDigital(sessionId) {
 async function sincronizarComissaoPedido(id_pedido, conn = null) {
     try {
         const run = (sql, params) => conn ? queryConn(conn, sql, params) : executeQuery(sql, params);
-        const rows = await run('SELECT vl_total, session_id FROM pedido WHERE id_pedido = ?', [id_pedido]);
+        const rows = await run('SELECT vl_total, session_id, mp_payment_id FROM pedido WHERE id_pedido = ?', [id_pedido]);
         if (!rows.length) return null;
-        const comissao = ehPedidoCardapioDigital(rows[0].session_id) ? calcularTaxaPlataforma(rows[0].vl_total) : 0;
+        const comissao = (ehPedidoCardapioDigital(rows[0].session_id) || rows[0].mp_payment_id) ? calcularTaxaPlataforma(rows[0].vl_total) : 0;
         await run('UPDATE pedido SET vl_comissao = ? WHERE id_pedido = ? AND (vl_comissao IS NULL OR vl_comissao <> ?)', [comissao, id_pedido, comissao]);
         return comissao;
     } catch (e) {
@@ -4269,7 +4286,7 @@ async function estornarPixDoPedido(pedido, id_pedido) {
     }
 }
 
-app.post("/pix/gerar", async (req, res) => {
+const pixGerarHandler = async (req, res) => {
     let reservaRef = null; // reserva do saldo devedor (ledger) feita para este Pix
     try {
         const { id_pedido, slug, id_estabelecimento, transaction_amount, description, payer, vl_entrega: vl_entrega_body } = req.body;
@@ -4488,7 +4505,8 @@ app.post("/pix/gerar", async (req, res) => {
             detalhes: error.response?.data || error.message 
         });
     }
-});
+};
+app.post("/pix/gerar", pixGerarHandler);
 
 // ===================================================================================
 // PIX: confirmação + notificação criada pelo SERVIDOR (idempotente e atômica)
@@ -4669,9 +4687,11 @@ async function confirmarPixEGerarNotificacao(mpPaymentId) {
             [pedido.id_pedido]
         );
 
-        // c) se não existe, o servidor cria
+        // c) se não existe, o servidor cria (pedido lançado no PDV com Pix pelo WhatsApp NÃO gera notificação:
+        //    a atendente já está com o pedido na mão; só o Cardápio Digital precisa desse aviso)
+        const origemPdv = !ehPedidoCardapioDigital(pedido.session_id) && pedido.id_usuario != null;
         let criada = false;
-        if (existente.length === 0) {
+        if (existente.length === 0 && !origemPdv) {
             const mensagem = await montarMensagemNotificacaoPedido(conn, pedido);
             await queryConn(
                 conn,
@@ -7158,6 +7178,897 @@ async function desligarMotoboysAposFechamento() {
 // Executa 15s após subir o servidor e depois a cada 5 minutos
 setTimeout(desligarMotoboysAposFechamento, 15000);
 setInterval(desligarMotoboysAposFechamento, 5 * 60 * 1000);
+
+
+// ===================================================================================
+// WHATSAPP (Baileys) — robô do balcão/PDV
+//   - Sessão do Baileys salva no MySQL (whatsapp_sessao): sobrevive a restart/deploy do Render
+//   - Vários estabelecimentos ao mesmo tempo (uma conexão por id_estabelecimento)
+//   - Saudação anti-spam, captura de pino GPS, contatos recentes para o PDV Delphi
+//   - Resumo do pedido + Pix (copia e cola + QR) ao lançar pedido no PDV
+//   - Avisos automáticos de status (P / E / F) + localização em 1 toque
+//
+// Variáveis de ambiente (todas opcionais):
+//   WHATSAPP_EXIGIR_LOGIN=true   exige o JWT do lojista nas rotas /whatsapp/publico/:slug/* (recomendado)
+//   WHATSAPP_LOG_LEVEL=info      nível de log interno do Baileys (padrão: silent)
+// ===================================================================================
+const QRCode = require('qrcode');
+const pino = require('pino');
+
+const waLogger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || 'silent' });
+const WA_SAUDACAO_HORAS = 6;
+const WA_SAUDACAO_IDADE_MAX_SEG = 15 * 60;       // não saúda mensagem "velha" que chegou de uma só vez ao reconectar
+const WA_URL_CARDAPIO = (slug) => `https://cardapio-cliente.vercel.app/cardapio_digital/${slug}`;
+const WA_URL_LOCALIZACAO = (idPedido) => `https://cardapio-cliente.vercel.app/localizacao/${idPedido}`;
+
+const waSessoes = new Map();                     // id_estabelecimento -> sessão em memória
+let waBaileysPromise = null;
+let waVersaoCache = null;                        // { version, ate }
+let waEncerrandoServidor = false;
+
+function waEsperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
+function waComTimeout(promise, ms, rotulo) {
+    let t;
+    const limite = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${rotulo || 'operação'}: tempo esgotado`)), ms); });
+    return Promise.race([promise, limite]).finally(() => clearTimeout(t));
+}
+
+// Baileys 7 é ESM puro; o projeto é CommonJS -> import() dinâmico
+function waCarregarBaileys() {
+    if (!waBaileysPromise) waBaileysPromise = import('@whiskeysockets/baileys');
+    return waBaileysPromise;
+}
+
+async function waVersaoWhatsApp(B) {
+    if (waVersaoCache && waVersaoCache.ate > Date.now()) return waVersaoCache.version;
+    try {
+        const r = await waComTimeout(B.fetchLatestBaileysVersion(), 5000, 'fetchLatestBaileysVersion');
+        if (r && Array.isArray(r.version)) {
+            waVersaoCache = { version: r.version, ate: Date.now() + 6 * 60 * 60 * 1000 };
+            return r.version;
+        }
+    } catch (e) { /* usa a versão embutida no Baileys */ }
+    return undefined;
+}
+
+// ----------------------------------------------------------------------------------
+// TABELAS (criadas sozinhas, se não existirem)
+// ----------------------------------------------------------------------------------
+async function waCriarTabelas() {
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS whatsapp_sessao (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            id_estabelecimento INT NOT NULL,
+            chave VARCHAR(190) NOT NULL,
+            valor LONGTEXT NOT NULL,
+            atualizado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            UNIQUE KEY uq_whatsapp_sessao (id_estabelecimento, chave)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS whatsapp_contato_recente (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            id_estabelecimento INT NOT NULL,
+            telefone VARCHAR(25) NOT NULL,
+            nome_whatsapp VARCHAR(120) NULL,
+            ultima_mensagem_em DATETIME NULL,
+            saudacao_enviada_em DATETIME NULL,
+            UNIQUE KEY uq_whatsapp_contato (id_estabelecimento, telefone),
+            KEY idx_whatsapp_contato_recente (id_estabelecimento, ultima_mensagem_em)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    `);
+}
+const waTabelasProntas = waCriarTabelas().then(() => true).catch((e) => {
+    console.error('[WhatsApp] Falha ao criar tabelas:', e.message);
+    return false;
+});
+
+// ----------------------------------------------------------------------------------
+// AUTH STATE DO BAILEYS NO MYSQL (substitui o useMultiFileAuthState)
+// ----------------------------------------------------------------------------------
+function waChaveDb(chave) {
+    return chave.length > 190 ? 'h:' + crypto.createHash('sha1').update(chave).digest('hex') : chave;
+}
+
+async function waUsarAuthStateMySQL(idEstab, B, sessao) {
+    const { BufferJSON, initAuthCreds, proto } = B;
+    const serializar = (v) => JSON.stringify(v, BufferJSON.replacer);
+    const desserializar = (s) => JSON.parse(s, BufferJSON.reviver);
+
+    const linha = await executeQuery(
+        "SELECT valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave = 'creds' LIMIT 1",
+        [idEstab]
+    );
+    const creds = linha.length ? desserializar(linha[0].valor) : initAuthCreds();
+
+    // Gravações das credenciais em fila: nunca fora de ordem, nunca depois de a sessão ser encerrada
+    let filaCreds = Promise.resolve();
+    sessao.esperarGravacoes = () => filaCreds;
+    const saveCreds = () => {
+        filaCreds = filaCreds.then(async () => {
+            if (sessao.encerrada) return;
+            await executeQuery(
+                "INSERT INTO whatsapp_sessao (id_estabelecimento, chave, valor) VALUES (?, 'creds', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)",
+                [idEstab, serializar(creds)]
+            );
+        }).catch((e) => console.error(`[WhatsApp ${idEstab}] Falha ao salvar credenciais:`, e.message));
+        return filaCreds;
+    };
+
+    const keys = {
+        get: async (type, ids) => {
+            const saida = {};
+            if (!ids || !ids.length) return saida;
+            const mapa = new Map(ids.map((id) => [waChaveDb(`${type}-${id}`), id]));
+            const rows = await executeQuery(
+                'SELECT chave, valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave IN (?)',
+                [idEstab, [...mapa.keys()]]
+            );
+            for (const r of rows) {
+                const id = mapa.get(r.chave);
+                let v = desserializar(r.valor);
+                if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
+                saida[id] = v;
+            }
+            return saida;
+        },
+        set: async (data) => {
+            if (sessao.encerrada) return;
+            const gravar = [];
+            const apagar = [];
+            for (const type of Object.keys(data)) {
+                for (const id of Object.keys(data[type])) {
+                    const valor = data[type][id];
+                    const chave = waChaveDb(`${type}-${id}`);
+                    if (valor === null || valor === undefined) apagar.push(chave);
+                    else gravar.push([idEstab, chave, serializar(valor)]);
+                }
+            }
+            if (gravar.length) {
+                await executeQuery(
+                    'INSERT INTO whatsapp_sessao (id_estabelecimento, chave, valor) VALUES ? ON DUPLICATE KEY UPDATE valor = VALUES(valor)',
+                    [gravar]
+                );
+            }
+            if (apagar.length) {
+                await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave IN (?)', [idEstab, apagar]);
+            }
+        }
+    };
+
+    return { state: { creds, keys }, saveCreds };
+}
+
+// ----------------------------------------------------------------------------------
+// TELEFONE / JID
+// ----------------------------------------------------------------------------------
+function waSoDigitos(v) { return String(v || '').replace(/\D/g, ''); }
+
+// Devolve só dígitos com DDI 55 (aceita "(15) 99999-9999", "15999999999", "5515999999999"...)
+function waNormalizarTelefone(v) {
+    let d = waSoDigitos(v).replace(/^0+/, '');
+    if (d.length === 10 || d.length === 11) d = '55' + d;
+    return d;
+}
+function waTelefoneValido(d) { return /^\d{12,15}$/.test(String(d || '')); }
+
+// Celulares antigos do Brasil podem estar cadastrados sem o 9 (ou o contrário)
+function waVariantesBR(d) {
+    const lista = [d];
+    if (d.startsWith('55')) {
+        if (d.length === 13 && d[4] === '9') lista.push(d.slice(0, 4) + d.slice(5));
+        else if (d.length === 12 && /[6-9]/.test(d[4])) lista.push(d.slice(0, 4) + '9' + d.slice(4));
+    }
+    return lista;
+}
+
+// null = número sem WhatsApp / inválido
+async function waResolverJid(sock, telefone) {
+    const d = waNormalizarTelefone(telefone);
+    if (!waTelefoneValido(d)) return null;
+    try {
+        const r = await waComTimeout(sock.onWhatsApp(...waVariantesBR(d)), 10000, 'onWhatsApp');
+        const ok = (r || []).find((x) => x && x.exists);
+        if (ok) return ok.jid;
+        if (r && r.length) return null;
+    } catch (e) {
+        console.warn('[WhatsApp] onWhatsApp falhou, usando o número como veio:', e.message);
+    }
+    return `${d}@s.whatsapp.net`;
+}
+
+function waSessaoConectada(idEstab) {
+    const s = waSessoes.get(Number(idEstab));
+    return s && s.status === 'CONECTADO' && s.sock ? s : null;
+}
+
+async function waEnviarTexto(idEstab, telefone, texto) {
+    const s = waSessaoConectada(idEstab);
+    if (!s) return false;
+    try {
+        const jid = await waResolverJid(s.sock, telefone);
+        if (!jid) { console.warn(`[WhatsApp ${idEstab}] Número ${telefone} sem WhatsApp.`); return false; }
+        await s.sock.sendMessage(jid, { text: texto });
+        return true;
+    } catch (e) {
+        console.error(`[WhatsApp ${idEstab}] Falha ao enviar texto:`, e.message);
+        return false;
+    }
+}
+
+async function waEnviarImagem(idEstab, telefone, buffer, legenda) {
+    const s = waSessaoConectada(idEstab);
+    if (!s) return false;
+    try {
+        const jid = await waResolverJid(s.sock, telefone);
+        if (!jid) return false;
+        await s.sock.sendMessage(jid, { image: buffer, caption: legenda || undefined });
+        return true;
+    } catch (e) {
+        console.error(`[WhatsApp ${idEstab}] Falha ao enviar imagem:`, e.message);
+        return false;
+    }
+}
+
+// ----------------------------------------------------------------------------------
+// CICLO DE VIDA DA SESSÃO
+// ----------------------------------------------------------------------------------
+async function waConectar(sessao) {
+    const B = await waCarregarBaileys();
+    const makeWASocket = B.default || B.makeWASocket;
+    const { state, saveCreds } = await waUsarAuthStateMySQL(sessao.id, B, sessao);
+    if (sessao.encerrada) return;
+
+    const version = await waVersaoWhatsApp(B);
+    const sock = makeWASocket({
+        ...(version ? { version } : {}),
+        auth: { creds: state.creds, keys: B.makeCacheableSignalKeyStore(state.keys, waLogger) },
+        logger: waLogger,
+        browser: ['99Burger', 'Chrome', '1.0.0'],
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        shouldSyncHistoryMessage: () => false,
+        generateHighQualityLinkPreview: false,
+        getMessage: async () => undefined
+    });
+
+    sessao.sock = sock;
+    sessao.state = state;
+
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', (u) => {
+        waAoMudarConexao(sessao, sock, B, u).catch((e) => console.error(`[WhatsApp ${sessao.id}] connection.update:`, e.message));
+    });
+    sock.ev.on('messages.upsert', (ev) => {
+        waAoReceberMensagens(sessao, sock, B, ev).catch((e) => console.error(`[WhatsApp ${sessao.id}] messages.upsert:`, e.message));
+    });
+}
+
+function waAgendarReconexao(sessao, atrasoMs) {
+    if (sessao.encerrada || waEncerrandoServidor) return;
+    if (sessao.timer) clearTimeout(sessao.timer);
+    sessao.status = 'CONECTANDO';
+    sessao.timer = setTimeout(() => {
+        sessao.timer = null;
+        if (sessao.encerrada || waEncerrandoServidor) return;
+        waConectar(sessao).catch((e) => {
+            console.error(`[WhatsApp ${sessao.id}] Falha ao reconectar:`, e.message);
+            sessao.tentativas += 1;
+            waAgendarReconexao(sessao, Math.min(60000, 2000 * 2 ** Math.min(sessao.tentativas, 5)));
+        });
+    }, atrasoMs);
+}
+
+async function waAoMudarConexao(sessao, sock, B, update) {
+    if (sessao.sock !== sock || sessao.encerrada) return;
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+        try {
+            sessao.qr = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
+            sessao.status = 'AGUARDANDO_QR';
+        } catch (e) {
+            console.error(`[WhatsApp ${sessao.id}] Falha ao gerar imagem do QR:`, e.message);
+        }
+    }
+
+    if (connection === 'open') {
+        sessao.status = 'CONECTADO';
+        sessao.qr = null;
+        sessao.tentativas = 0;
+        try { sessao.telefone = waSoDigitos(B.jidDecode(sock.user && sock.user.id)?.user) || null; } catch (e) { sessao.telefone = null; }
+        console.log(`✅ [WhatsApp ${sessao.id}] Conectado (${sessao.telefone || 'número desconhecido'}).`);
+        return;
+    }
+
+    if (connection === 'close') {
+        const codigo = lastDisconnect?.error?.output?.statusCode;
+        const DR = B.DisconnectReason;
+        sessao.qr = null;
+
+        // Desconectou pelo celular ("Aparelhos conectados"): credenciais não valem mais
+        if (codigo === DR.loggedOut) {
+            console.warn(`[WhatsApp ${sessao.id}] Sessão encerrada pelo celular. Limpando credenciais.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: true });
+            return;
+        }
+        // Outra instância (ex.: deploy do Render sobrepondo a antiga) assumiu a sessão: NÃO briga por ela
+        if (codigo === DR.connectionReplaced) {
+            console.warn(`[WhatsApp ${sessao.id}] Sessão assumida por outra instância. Esta instância não reconecta.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            return;
+        }
+
+        const pareado = !!(sessao.state && sessao.state.creds && sessao.state.creds.me);
+        const reinicioAposPareamento = codigo === DR.restartRequired;
+        // Ainda não pareou (QR expirou/ninguém leu): para; a próxima consulta de status gera outro QR
+        if (!pareado && !reinicioAposPareamento) {
+            console.log(`[WhatsApp ${sessao.id}] QR Code expirou sem pareamento.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            return;
+        }
+
+        sessao.tentativas += 1;
+        if (codigo === DR.badSession && sessao.tentativas > 8) {
+            console.error(`[WhatsApp ${sessao.id}] Sessão corrompida após várias tentativas. Parando (gere um novo QR).`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            return;
+        }
+        const atraso = reinicioAposPareamento ? 500 : Math.min(60000, 2000 * 2 ** Math.min(sessao.tentativas, 5));
+        console.warn(`[WhatsApp ${sessao.id}] Conexão fechada (código ${codigo || '?'}). Reconectando em ${Math.round(atraso / 1000)}s...`);
+        waAgendarReconexao(sessao, atraso);
+    }
+}
+
+async function waIniciarSessao(idEstab) {
+    idEstab = Number(idEstab);
+    const existente = waSessoes.get(idEstab);
+    if (existente) return existente;
+
+    // Registra ANTES de qualquer await: duas chamadas simultâneas nunca abrem dois sockets
+    const sessao = {
+        id: idEstab, sock: null, state: null, status: 'CONECTANDO', qr: null, telefone: null,
+        tentativas: 0, encerrada: false, timer: null, recemIniciada: true, esperarGravacoes: () => Promise.resolve()
+    };
+    waSessoes.set(idEstab, sessao);
+
+    try {
+        await waTabelasProntas;
+        await waConectar(sessao);
+    } catch (e) {
+        console.error(`[WhatsApp ${idEstab}] Falha ao iniciar:`, e.message);
+        if (waSessoes.get(idEstab) === sessao) waSessoes.delete(idEstab);
+        throw e;
+    }
+    return sessao;
+}
+
+async function waEncerrarSessao(idEstab, { logout = false, limpar = true } = {}) {
+    idEstab = Number(idEstab);
+    const s = waSessoes.get(idEstab);
+    if (s) {
+        s.encerrada = true;
+        if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+        if (s.sock) {
+            if (logout) { try { await waComTimeout(s.sock.logout(), 6000, 'logout'); } catch (e) { /* já caiu */ } }
+            try { s.sock.end(undefined); } catch (e) { /* ignora */ }
+        }
+        waSessoes.delete(idEstab);
+        try { await s.esperarGravacoes(); } catch (e) { /* ignora */ }
+    }
+    if (limpar) {
+        await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ?', [idEstab]);
+    }
+}
+
+// Estado para a página do Cardápio Digital
+async function waObterStatus(idEstab) {
+    idEstab = Number(idEstab);
+    let s = waSessoes.get(idEstab);
+    let acabouDeIniciar = false;
+    if (!s) {
+        s = await waIniciarSessao(idEstab);
+        acabouDeIniciar = true;
+    }
+
+    // Recém iniciada: espera o Baileys devolver o primeiro QR (até ~10s) para a página já receber a imagem
+    if (acabouDeIniciar) {
+        for (let i = 0; i < 20 && waSessoes.get(idEstab) === s && s.status === 'CONECTANDO' && !s.qr; i++) {
+            await waEsperar(500);
+        }
+    }
+
+    if (s.status === 'CONECTADO') return { status: 'CONECTADO', telefone: s.telefone };
+    if (s.status === 'AGUARDANDO_QR' && s.qr) return { status: 'AGUARDANDO_QR', qr_base64: s.qr };
+    return { status: 'DESCONECTADO', gerando_qr: waSessoes.get(idEstab) === s };
+}
+
+// Sobe sozinho as sessões que já estavam pareadas (deploy / restart do Render)
+async function waIniciarSessoesSalvas() {
+    try {
+        await waTabelasProntas;
+        const rows = await executeQuery(
+            `SELECT DISTINCT id_estabelecimento FROM whatsapp_sessao WHERE chave = 'creds' AND valor LIKE '%"me":{%'`
+        );
+        if (rows.length) console.log(`[WhatsApp] Restaurando ${rows.length} sessão(ões) salva(s) no banco...`);
+        for (const r of rows) {
+            waIniciarSessao(r.id_estabelecimento).catch((e) => console.error(`[WhatsApp ${r.id_estabelecimento}] Não restaurou:`, e.message));
+            await waEsperar(1500);
+        }
+    } catch (e) {
+        console.error('[WhatsApp] Erro ao restaurar sessões:', e.message);
+    }
+}
+setTimeout(waIniciarSessoesSalvas, 4000);
+
+// Render manda SIGTERM no deploy: fecha os sockets SEM deslogar e termina
+process.on('SIGTERM', async () => {
+    waEncerrandoServidor = true;
+    try {
+        const filas = [];
+        for (const s of waSessoes.values()) {
+            if (s.timer) clearTimeout(s.timer);
+            filas.push(s.esperarGravacoes());
+            try { if (s.sock) s.sock.end(undefined); } catch (e) { /* ignora */ }
+        }
+        await waComTimeout(Promise.all(filas), 4000, 'SIGTERM');
+    } catch (e) { /* ignora */ }
+    process.exit(0);
+});
+
+// ----------------------------------------------------------------------------------
+// MENSAGENS RECEBIDAS
+// ----------------------------------------------------------------------------------
+function waTimestampSeg(ts) {
+    if (ts && typeof ts === 'object' && typeof ts.toNumber === 'function') return ts.toNumber();
+    return Number(ts) || 0;
+}
+
+async function waTelefoneDaMensagem(sock, key) {
+    const jids = [key.remoteJid, key.remoteJidAlt].filter(Boolean);
+    for (const j of jids) {
+        if (j.endsWith('@s.whatsapp.net')) return waSoDigitos(j.split('@')[0].split(':')[0]);
+    }
+    const lid = jids.find((j) => j.endsWith('@lid'));
+    if (lid) {
+        try {
+            const pn = await sock.signalRepository?.lidMapping?.getPNForLID(lid);
+            if (pn) return waSoDigitos(String(pn).split('@')[0].split(':')[0]);
+        } catch (e) { /* sem mapeamento */ }
+    }
+    return null;
+}
+
+async function waAoReceberMensagens(sessao, sock, B, { messages, type }) {
+    if (sessao.sock !== sock || sessao.encerrada || type !== 'notify') return;
+    for (const msg of messages || []) {
+        try {
+            await waTratarMensagem(sessao, sock, B, msg);
+        } catch (e) {
+            console.error(`[WhatsApp ${sessao.id}] Erro ao tratar mensagem:`, e.message);
+        }
+    }
+}
+
+async function waTratarMensagem(sessao, sock, B, msg) {
+    const key = msg.key || {};
+    const jid = key.remoteJid || '';
+    // Ignora: sem conteúdo, enviada pela própria loja, grupos, status, listas de transmissão e canais
+    if (!msg.message || key.fromMe) return;
+    if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter') || jid === 'status@broadcast') return;
+
+    const conteudo = B.normalizeMessageContent(msg.message) || {};
+    const tipo = Object.keys(conteudo).find((k) => k !== 'messageContextInfo' && k !== 'senderKeyDistributionMessage');
+    if (!tipo || ['protocolMessage', 'reactionMessage', 'encReactionMessage', 'pollUpdateMessage', 'keepInChatMessage'].includes(tipo)) return;
+
+    const telefone = await waTelefoneDaMensagem(sock, key);
+    if (!telefone || !waTelefoneValido(telefone)) {
+        console.warn(`[WhatsApp ${sessao.id}] Mensagem de ${jid} sem telefone identificável (LID sem mapeamento). Ignorada.`);
+        return;
+    }
+    const nome = String(msg.pushName || '').trim().slice(0, 120);
+
+    // 1) Contato recente (alimenta a lista de 1 clique do PDV)
+    await executeQuery(
+        `INSERT INTO whatsapp_contato_recente (id_estabelecimento, telefone, nome_whatsapp, ultima_mensagem_em)
+         VALUES (?, ?, ?, NOW())
+         ON DUPLICATE KEY UPDATE
+            nome_whatsapp = COALESCE(NULLIF(VALUES(nome_whatsapp), ''), nome_whatsapp),
+            ultima_mensagem_em = NOW()`,
+        [sessao.id, telefone.slice(0, 25), nome || null]
+    );
+
+    // 2) Localização nativa do WhatsApp -> pino do pedido ativo
+    const loc = conteudo.locationMessage || conteudo.liveLocationMessage;
+    if (loc && loc.degreesLatitude != null && loc.degreesLongitude != null) {
+        const idPedido = await waSalvarPinoNoPedido(sessao.id, telefone, loc.degreesLatitude, loc.degreesLongitude);
+        if (idPedido) {
+            await sock.sendMessage(jid, { text: `Localização recebida e enviada ao motoboy ✅ (pedido #${idPedido})` });
+            return;
+        }
+    }
+
+    // 3) Saudação automática (no máximo 1 a cada 6h por cliente)
+    const idade = Date.now() / 1000 - waTimestampSeg(msg.messageTimestamp);
+    if (idade > WA_SAUDACAO_IDADE_MAX_SEG) return;
+    await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome);
+}
+
+async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
+    const ant = await executeQuery(
+        'SELECT saudacao_enviada_em FROM whatsapp_contato_recente WHERE id_estabelecimento = ? AND telefone = ? LIMIT 1',
+        [idEstab, telefone.slice(0, 25)]
+    );
+    const anterior = ant.length ? ant[0].saudacao_enviada_em : null;
+
+    // "Reserva" atômica: se duas mensagens chegarem juntas, só uma saudação sai
+    const upd = await executeQuery(
+        `UPDATE whatsapp_contato_recente
+            SET saudacao_enviada_em = NOW()
+          WHERE id_estabelecimento = ? AND telefone = ?
+            AND (saudacao_enviada_em IS NULL OR saudacao_enviada_em <= (NOW() - INTERVAL ${WA_SAUDACAO_HORAS} HOUR))`,
+        [idEstab, telefone.slice(0, 25)]
+    );
+    if (!upd.affectedRows) return;
+
+    try {
+        const est = await executeQuery('SELECT nome, slug FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1', [idEstab]);
+        const loja = est[0] || {};
+        const primeiroNome = nome ? nome.split(/\s+/)[0] : '';
+        const linhas = [
+            `Olá${primeiroNome ? ', ' + primeiroNome : ''}! 👋 Aqui é da *${loja.nome || 'nossa lanchonete'}*.`,
+            'Recebemos sua mensagem e já já um atendente te responde. 😊'
+        ];
+        if (loja.slug) {
+            linhas.push('', `Se preferir, também dá pra ver o cardápio e pedir por aqui: ${WA_URL_CARDAPIO(loja.slug)}`);
+        }
+        await sock.sendMessage(jid, { text: linhas.join('\n') });
+    } catch (e) {
+        // Não conseguiu enviar: devolve o carimbo anterior para tentar de novo na próxima mensagem
+        console.error(`[WhatsApp ${idEstab}] Falha ao enviar saudação:`, e.message);
+        try {
+            await executeQuery(
+                'UPDATE whatsapp_contato_recente SET saudacao_enviada_em = ? WHERE id_estabelecimento = ? AND telefone = ?',
+                [anterior, idEstab, telefone.slice(0, 25)]
+            );
+        } catch (e2) { /* ignora */ }
+    }
+}
+
+// dt_pedido é gravado em horário de Brasília (UTC-3) sem fuso; esta função faz o mesmo cálculo
+function waBrasiliaTexto(deslocamentoMs = 0) {
+    return new Date(Date.now() - 3 * 60 * 60 * 1000 + deslocamentoMs).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+const WA_SQL_FONE_SO_DIGITOS = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(p.fone_cliente, '(', ''), ')', ''), '-', ''), ' ', ''), '+', '')";
+
+// Pedido ativo (A/P/E) das últimas 2h deste telefone -> grava pino + link do Google Maps em pedido.rota
+async function waSalvarPinoNoPedido(idEstab, telefone, latitude, longitude) {
+    const c = coordsValidas(latitude, longitude);
+    if (!c) return null;
+    const rows = await executeQuery(
+        `SELECT p.id_pedido
+           FROM pedido p
+          WHERE p.id_estabelecimento = ?
+            AND p.status IN ('A','P','E')
+            AND p.dt_pedido >= ?
+            AND p.fone_cliente IS NOT NULL
+            AND RIGHT(${WA_SQL_FONE_SO_DIGITOS}, 8) = ?
+          ORDER BY p.id_pedido DESC
+          LIMIT 1`,
+        [idEstab, waBrasiliaTexto(-2 * 60 * 60 * 1000), telefone.slice(-8)]
+    );
+    if (!rows.length) return null;
+    const idPedido = rows[0].id_pedido;
+    const link = `https://www.google.com/maps?q=${c.lat},${c.lng}`;
+    await executeQuery('UPDATE pedido SET rota = ? WHERE id_pedido = ? AND id_estabelecimento = ?', [link, idPedido, idEstab]);
+    console.log(`📍 [WhatsApp ${idEstab}] Pino do pedido #${idPedido} salvo pelo WhatsApp.`);
+    return idPedido;
+}
+
+// ----------------------------------------------------------------------------------
+// PEDIDO LANÇADO NO PDV: resumo + Pix (copia e cola + QR) + link de localização
+// ----------------------------------------------------------------------------------
+function waChamarHandler(handler, body) {
+    const chamada = new Promise((resolve) => {
+        let status = 200;
+        const res = {
+            status(c) { status = c; return res; },
+            json(d) { resolve({ status, data: d }); return res; },
+            sendStatus(c) { resolve({ status: c, data: null }); return res; }
+        };
+        Promise.resolve(handler({ body, headers: {}, query: {}, params: {} }, res))
+            .catch((e) => resolve({ status: 500, data: { error: e.message } }));
+    });
+    return waComTimeout(chamada, 60000, 'geração do Pix');
+}
+
+function waMontarResumoPedido(p, itens, loja, { pixOnline }) {
+    const itensTxt = itens.map((i) => {
+        const extras = String(i.observacao || '')
+            .split(/\r?\n|\s\|\s/).map((l) => l.trim()).filter(Boolean)
+            .map((l) => `   _${l.replace(/^[-+]\s*/, '')}_`);
+        return [`${parseInt(i.qtd, 10) || 0}x ${i.nome_produto}`, ...extras].join('\n');
+    }).join('\n');
+
+    const entrega = pedidoTemEntrega(p.vl_entrega, p.local_consumo);
+    const retirada = String(p.local_consumo || '').toUpperCase() === 'RETIRADA';
+    const primeiroNome = String(p.nome_cliente || '').trim().split(/\s+/)[0];
+
+    const linhas = [
+        `*Pedido #${p.id_pedido}* — ${loja.nome || ''}`.trim(),
+        `Olá${primeiroNome && primeiroNome !== '-' ? ', ' + primeiroNome : ''}! Recebemos o seu pedido ✅`,
+        '',
+        '*Itens*',
+        itensTxt
+    ];
+    if (entrega) linhas.push('', `*Entrega*\n${p.endereco_entrega || '(endereço a confirmar)'}`);
+    else if (retirada) linhas.push('', '*Retirada no local*');
+    else if (p.numero_mesa) linhas.push('', `*Mesa ${p.numero_mesa}*`);
+    if (p.observacao && String(p.observacao).trim()) linhas.push('', `*Obs.:* ${String(p.observacao).trim()}`);
+
+    linhas.push('', `*Pagamento:* ${p.forma_pagamento || 'A combinar'}`);
+    if (Number(p.vl_entrega) > 0) {
+        linhas.push(`Subtotal: ${formatarBRL(p.vl_subtotal)}`, `Entrega: ${formatarBRL(p.vl_entrega)}`);
+    }
+    linhas.push(`*Total: ${formatarBRL(p.vl_total)}*`);
+    if (Number(p.troco) > 0) {
+        linhas.push(`Troco: levar troco para ${formatarBRL(p.dinheiro)} (troco de ${formatarBRL(p.troco)})`);
+    }
+    if (pixOnline) linhas.push('', '💠 O QR Code e o código *Pix Copia e Cola* vão nas próximas mensagens.');
+    if (entrega) {
+        linhas.push('', `📍 Pra o motoboy achar rapidinho, toque no link e envie sua localização exata:\n${WA_URL_LOCALIZACAO(p.id_pedido)}`);
+    }
+    return linhas.join('\n');
+}
+
+// Retorna { enviado, motivo?, pix? }. Nunca lança erro (roda "em segundo plano" após criar o pedido).
+async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
+    try {
+        if (!waSessaoConectada(idEstab)) {
+            console.log(`[WhatsApp ${idEstab}] Pedido #${idPedido}: WhatsApp da loja desconectado, nada enviado.`);
+            return { enviado: false, motivo: 'whatsapp_desconectado' };
+        }
+
+        const peds = await executeQuery(
+            `SELECT p.*, e.nome AS nome_estab, e.mp_access_token
+               FROM pedido p
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+              WHERE p.id_pedido = ? AND p.id_estabelecimento = ? LIMIT 1`,
+            [idPedido, idEstab]
+        );
+        if (!peds.length) return { enviado: false, motivo: 'pedido_nao_encontrado' };
+        const p = peds[0];
+        const telefone = waNormalizarTelefone(p.fone_cliente);
+        if (!waTelefoneValido(telefone)) return { enviado: false, motivo: 'telefone_invalido' };
+
+        const itens = await executeQuery(
+            `SELECT i.qtd, o.nome AS nome_produto, i.observacao
+               FROM pedido_item i
+               INNER JOIN produto o ON o.id_produto = i.id_produto
+              WHERE i.id_pedido = ?
+              ORDER BY i.id_item`,
+            [idPedido]
+        );
+
+        const ehPix = String(p.forma_pagamento || '').toUpperCase().includes('PIX');
+        // Só gera Pix com comissão se a loja tem a PRÓPRIA credencial do Mercado Pago:
+        // sem ela o /pix/gerar cairia no token da plataforma (dinheiro na conta errada e sem application_fee)
+        const lojaTemTokenProprio = !!p.mp_access_token && p.mp_access_token !== process.env.MP_ACCESS_TOKEN;
+        const querPixOnline = gerarPix && ehPix && Number(p.vl_total) > 0;
+        if (querPixOnline && !lojaTemTokenProprio) {
+            console.warn(`[WhatsApp ${idEstab}] Pedido #${idPedido}: loja sem token próprio do Mercado Pago, Pix online não gerado.`);
+        }
+
+        // Gera o Pix ANTES de enviar o resumo, para o resumo já avisar se o QR vai (ou não) chegar
+        let pix = null;
+        if (querPixOnline && lojaTemTokenProprio) {
+            const r = await waChamarHandler(pixGerarHandler, {
+                id_pedido: p.id_pedido,
+                id_estabelecimento: idEstab,
+                transaction_amount: Number(p.vl_total),
+                description: `Pedido #${p.id_pedido} - ${p.nome_estab || 'Lanchonete'}`.slice(0, 200),
+                payer: { first_name: p.nome_cliente && p.nome_cliente !== '-' ? p.nome_cliente : 'Cliente' }
+            });
+            if (r.status === 200 && r.data && r.data.mp_qr_code) pix = r.data;
+            else console.error(`[WhatsApp ${idEstab}] Pedido #${idPedido}: Pix não gerado (status ${r.status}):`, JSON.stringify(r.data));
+        }
+
+        const resumo = waMontarResumoPedido(p, itens, { nome: p.nome_estab }, { pixOnline: !!pix });
+        const okResumo = await waEnviarTexto(idEstab, telefone, resumo);
+        if (!okResumo) return { enviado: false, motivo: 'falha_no_envio' };
+
+        if (pix) {
+            await waEsperar(1000);
+            let imagem;
+            try {
+                imagem = pix.mp_qr_code_base64
+                    ? Buffer.from(pix.mp_qr_code_base64, 'base64')
+                    : await QRCode.toBuffer(pix.mp_qr_code, { width: 480, margin: 2 });
+            } catch (e) { imagem = null; }
+            if (imagem) {
+                await waEnviarImagem(idEstab, telefone, imagem, `QR Code Pix — ${formatarBRL(p.vl_total)}\nOu copie o código na próxima mensagem 👇`);
+                await waEsperar(1000);
+            }
+            // Código em mensagem SEPARADA e sozinha: o cliente toca e copia
+            await waEnviarTexto(idEstab, telefone, String(pix.mp_qr_code));
+        } else if (querPixOnline) {
+            await waEsperar(800);
+            await waEnviarTexto(idEstab, telefone, 'Não consegui gerar o QR Code do Pix agora. Nossa atendente já te passa os dados para pagamento. 🙏');
+        }
+
+        return { enviado: true, pix: !!pix };
+    } catch (e) {
+        console.error(`[WhatsApp ${idEstab}] Erro ao enviar pedido #${idPedido}:`, e.message);
+        return { enviado: false, motivo: 'erro', detalhe: e.message };
+    }
+}
+
+// ----------------------------------------------------------------------------------
+// AVISOS DE STATUS (P = Em Produção, E = Saiu para entrega, F = Finalizado)
+// ----------------------------------------------------------------------------------
+async function waNotificarStatus(idEstab, idPedido, status) {
+    try {
+        if (!['P', 'E', 'F'].includes(status)) return;
+        if (!waSessaoConectada(idEstab)) return;
+
+        const rows = await executeQuery(
+            `SELECT p.id_pedido, p.nome_cliente, p.fone_cliente, p.local_consumo, p.vl_entrega,
+                    (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario
+                      WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
+                    e.nome AS nome_estab
+               FROM pedido p
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+              WHERE p.id_pedido = ? AND p.id_estabelecimento = ? LIMIT 1`,
+            [idPedido, idEstab]
+        );
+        if (!rows.length) return;
+        const p = rows[0];
+        const telefone = waNormalizarTelefone(p.fone_cliente);
+        if (!waTelefoneValido(telefone)) return;
+
+        const primeiroNome = String(p.nome_cliente || '').trim().split(/\s+/)[0];
+        const saudacao = primeiroNome && primeiroNome !== '-' ? `, ${primeiroNome}` : '';
+        const retirada = String(p.local_consumo || '').toUpperCase() === 'RETIRADA';
+        let texto;
+
+        if (status === 'P') {
+            texto = `👨‍🍳 *Pedido #${p.id_pedido} em preparo!*\nJá estamos preparando o seu pedido${saudacao}. Avisamos quando sair. 😋`;
+        } else if (status === 'E') {
+            if (retirada) {
+                texto = `✅ *Pedido #${p.id_pedido} pronto!*\nPode vir retirar${saudacao}. Estamos te esperando! 🍔`;
+            } else {
+                const moto = String(p.nome_motorista || '').trim().split(/\s+/)[0];
+                texto = `🛵 *Pedido #${p.id_pedido} saiu para entrega!*\n` +
+                    (moto ? `Seu motoboy é o(a) *${moto}*. ` : '') +
+                    'Fique de olho, já já ele chega aí!';
+            }
+        } else {
+            texto = `✅ *Pedido #${p.id_pedido} finalizado!*\nObrigado pela preferência${saudacao}! Volte sempre. 🍔❤️`;
+        }
+
+        await waEnviarTexto(idEstab, telefone, texto);
+    } catch (e) {
+        console.error(`[WhatsApp ${idEstab}] Falha ao avisar status do pedido #${idPedido}:`, e.message);
+    }
+}
+
+// ----------------------------------------------------------------------------------
+// ROTAS
+// ----------------------------------------------------------------------------------
+// Pareamento: por padrão aberto (a página pública do cardápio não tem login).
+// Com WHATSAPP_EXIGIR_LOGIN=true, só o lojista logado (JWT) dono do slug pode ver o QR / desconectar.
+async function waGuardaPareamento(req, res, next) {
+    try {
+        const slug = normalizarSlug(req.params.slug);
+        const est = slug
+            ? await executeQuery('SELECT id_estabelecimento FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? LIMIT 1', [slug])
+            : [];
+        if (!est.length) return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+        req.waIdEstab = est[0].id_estabelecimento;
+
+        if (process.env.WHATSAPP_EXIGIR_LOGIN === 'true') {
+            return token.ValidateJWT(req, res, () => {
+                if (Number(req.id_estabelecimento) !== Number(req.waIdEstab)) {
+                    return res.status(403).json({ error: 'Sem permissão para este estabelecimento.' });
+                }
+                next();
+            });
+        }
+        return next();
+    } catch (e) {
+        return res.status(500).json({ error: e.message });
+    }
+}
+
+app.get('/whatsapp/publico/:slug/status', waGuardaPareamento, async (req, res) => {
+    try {
+        return res.json(await waObterStatus(req.waIdEstab));
+    } catch (e) {
+        console.error('[WhatsApp] Erro no status:', e.message);
+        return res.status(500).json({ status: 'DESCONECTADO', error: 'Não foi possível iniciar a conexão com o WhatsApp.' });
+    }
+});
+
+app.post('/whatsapp/publico/:slug/desconectar', waGuardaPareamento, async (req, res) => {
+    try {
+        await waEncerrarSessao(req.waIdEstab, { logout: true, limpar: true });
+        return res.json({ status: 'DESCONECTADO', message: 'WhatsApp desconectado. Gere um novo QR Code para reconectar.' });
+    } catch (e) {
+        console.error('[WhatsApp] Erro ao desconectar:', e.message);
+        return res.status(500).json({ error: 'Erro ao desconectar o WhatsApp.' });
+    }
+});
+
+// PDV Delphi: últimos 15 contatos que mandaram mensagem (escolha em 1 clique na Sacola)
+app.get('/whatsapp/contatos-recentes', token.ValidateJWT, async (req, res) => {
+    try {
+        await waTabelasProntas;
+        const rows = await executeQuery(
+            `SELECT telefone, nome_whatsapp, ultima_mensagem_em
+               FROM whatsapp_contato_recente
+              WHERE id_estabelecimento = ?
+              ORDER BY ultima_mensagem_em DESC
+              LIMIT 15`,
+            [req.id_estabelecimento]
+        );
+        return res.json(rows);
+    } catch (e) {
+        console.error('[WhatsApp] Erro ao listar contatos recentes:', e.message);
+        return res.status(500).json({ error: 'Erro ao listar contatos recentes.' });
+    }
+});
+
+// Página pública "localização em 1 toque" (link enviado no resumo do pedido)
+const waLimiteLocalizacao = new Map();   // pedido -> [timestamps]
+app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
+    try {
+        const idPedido = parseInt(req.params.id, 10);
+        if (!Number.isInteger(idPedido) || idPedido <= 0) return res.status(400).json({ error: 'Pedido inválido.' });
+
+        const c = coordsValidas(req.body && req.body.latitude, req.body && req.body.longitude);
+        if (!c) return res.status(400).json({ error: 'Localização inválida.' });
+
+        // Freio simples: 10 envios / 10 min por pedido
+        const agora = Date.now();
+        const recentes = (waLimiteLocalizacao.get(idPedido) || []).filter((t) => agora - t < 10 * 60 * 1000);
+        if (recentes.length >= 10) return res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos.' });
+        recentes.push(agora);
+        waLimiteLocalizacao.set(idPedido, recentes);
+        if (waLimiteLocalizacao.size > 5000) waLimiteLocalizacao.clear();
+
+        // Só pedidos em andamento e recentes (12h) aceitam localização por link público
+        const rows = await executeQuery(
+            `SELECT p.id_pedido, p.id_estabelecimento, p.fone_cliente, e.latitude, e.longitude
+               FROM pedido p
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+              WHERE p.id_pedido = ? AND p.status IN ('W','A','P','E') AND p.dt_pedido >= ?
+              LIMIT 1`,
+            [idPedido, waBrasiliaTexto(-12 * 60 * 60 * 1000)]
+        );
+        if (!rows.length) return res.status(404).json({ error: 'Pedido não encontrado ou já encerrado.' });
+        const ped = rows[0];
+
+        // Antifraude: pino a mais de GEO_MAX_KM da loja é rejeitado
+        if (ped.latitude != null && ped.longitude != null) {
+            const km = haversineMetros(Number(ped.latitude), Number(ped.longitude), c.lat, c.lng) / 1000;
+            if (km > GEO_MAX_KM) return res.status(400).json({ error: 'Essa localização está longe demais da loja. Confira se o GPS está correto.' });
+        }
+
+        const link = `https://www.google.com/maps?q=${c.lat},${c.lng}`;
+        await executeQuery('UPDATE pedido SET rota = ? WHERE id_pedido = ?', [link, idPedido]);
+
+        // Aviso no WhatsApp em segundo plano (não atrasa nem derruba a resposta)
+        if (ped.fone_cliente) {
+            waEnviarTexto(ped.id_estabelecimento, ped.fone_cliente, 'Localização recebida e enviada ao motoboy ✅')
+                .catch(() => {});
+        }
+        return res.json({ sucesso: true, rota: link });
+    } catch (e) {
+        console.error('[Localização pública] Erro:', e.message);
+        return res.status(500).json({ error: 'Erro ao salvar a localização.' });
+    }
+});
 
 
 const port = process.env.PORT || 3000;
