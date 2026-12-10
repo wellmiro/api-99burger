@@ -7931,7 +7931,7 @@ function waMontarResumoPedido(p, itens, loja, { pixOnline }) {
 
     const linhas = [
         `*Pedido #${p.id_pedido}* — ${loja.nome || ''}`.trim(),
-        `Olá${primeiroNome && primeiroNome !== '-' ? ', ' + primeiroNome : ''}! Recebemos o seu pedido ✅`,
+        `Olá${/\p{L}/u.test(primeiroNome) ? ', ' + primeiroNome : ''}! Recebemos o seu pedido ✅`,
         '',
         '*Itens*',
         itensTxt
