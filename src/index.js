@@ -4113,7 +4113,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
 
     const rows = await executeQuery(
         `SELECT p.id_pedido, p.id_estabelecimento, p.status, p.forma_pagamento, p.vl_total, p.vl_entrega,
-                p.local_consumo, p.session_id, p.mp_payment_id, p.placa, p.id_motorista, e.mp_access_token
+                p.local_consumo, p.session_id, p.mp_payment_id, p.mp_status, p.placa, p.id_motorista, e.mp_access_token
            FROM pedido p
            INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
           WHERE p.id_pedido = ? ${filtroEstab}`,
@@ -4134,8 +4134,19 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
 
     // Pix online já teve a comissão cobrada na hora (application_fee) — não gera débito
     const formaPag = String(p.forma_pagamento || '').toUpperCase();
-    const ehPixOnline = formaPag.includes('PIX') && (!!p.mp_payment_id || formaPag.includes('ONLINE'));
-    if (ehPixOnline) return { registrado: false, motivo: 'pix_online_ja_dividido' };
+    // Só conta como pago quando o Mercado Pago aprovou: QR gerado e não pago continua devendo a comissão
+    let pixAprovado = String(p.mp_status || '').toLowerCase() === 'approved';
+    if (!pixAprovado && p.mp_payment_id) {
+        try {
+            // confere direto no MP, caso o webhook tenha se perdido
+            const mp = await consultarPagamentoMP(p.mp_payment_id);
+            pixAprovado = mp.encontrado && mp.status === 'approved';
+        } catch (e) {
+            console.error(`[Ledger] Pedido ${id_pedido}: não deu para consultar o Pix ${p.mp_payment_id}, débito NÃO gravado (conferir):`, e.message);
+            return { registrado: false, motivo: 'falha_ao_consultar_pix' };
+        }
+    }
+    if (formaPag.includes('PIX') && pixAprovado) return { registrado: false, motivo: 'pix_online_ja_dividido' };
 
     const lojaComSplit = !!p.mp_access_token && p.mp_access_token !== process.env.MP_ACCESS_TOKEN;
     if (!lojaComSplit) return { registrado: false, motivo: 'loja_sem_conta_mercado_pago_vinculada' };
@@ -4753,6 +4764,16 @@ async function confirmarPixEGerarNotificacao(mpPaymentId) {
         } catch (e) {
             console.error('[Ledger] Falha ao confirmar compensação do Pix', mpPaymentId, e.message);
         }
+
+        // a2.1) Pix pago DEPOIS de finalizado: a comissão já saiu no application_fee, cancela o débito guardado
+        await queryConn(
+            conn,
+            `UPDATE repasse_lancamento
+                SET status = 'CANCELADO', vl_motoboy_aberto = 0, vl_comissao_aberto = 0
+              WHERE id_pedido = ? AND status = 'ABERTO'
+                AND vl_comissao_aberto = vl_comissao AND vl_motoboy_aberto = vl_taxa_motoboy`,
+            [pedido.id_pedido]
+        );
 
         // a3) rede de segurança: garante vl_comissao do pedido (cardápio) e carimba a quitação do saldo abatido neste Pix
         await sincronizarComissaoPedido(pedido.id_pedido, conn);
