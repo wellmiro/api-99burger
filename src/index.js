@@ -3275,6 +3275,10 @@ app.post('/pedidos/publico', async (req, res) => {
             });
         }
 
+        // Brinde: falha aqui nunca derruba o pedido
+        await brindeAplicar(p.brinde_token, idPedido, id_estabelecimento, p.fone_cliente, !!mp_payment_id)
+            .catch(e => console.error('[Brinde] Falha ao aplicar:', e.message));
+
         return idPedido;
     })();
 
@@ -7849,6 +7853,124 @@ async function waTratarMensagem(sessao, sock, B, msg) {
     await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome);
 }
 
+// ================== BRINDE (adicional de batata) ==================
+// NOVO: nunca pediu. FIDELIDADE: 5 pedidos finalizados desde o último brinde (só no Pix).
+const BRINDE_MINUTOS = Number(process.env.PROMO_BRINDE_MINUTOS) || 10;
+const BRINDE_A_CADA = 5;
+
+const brindeTabela = executeQuery(`
+    CREATE TABLE IF NOT EXISTS promo_brinde (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        id_estabelecimento INT NOT NULL,
+        token VARCHAR(40) NOT NULL UNIQUE,
+        telefone VARCHAR(25) NOT NULL,
+        tipo VARCHAR(12) NOT NULL,
+        id_produto INT NOT NULL,
+        criado_em DATETIME NOT NULL,
+        expira_em DATETIME NOT NULL,
+        id_pedido INT NULL,
+        usado_em DATETIME NULL,
+        KEY idx_brinde_fone (id_estabelecimento, telefone)
+    )`).catch(e => console.error('[Brinde] Falha ao criar tabela:', e.message));
+
+// Brinde "gasto": ligado a pedido não cancelado (Pix não pago libera depois de 1h)
+const BRINDE_USADO = `b.id_pedido IS NOT NULL AND p.status <> 'C'
+    AND NOT (p.status = 'W' AND b.usado_em < NOW() - INTERVAL 1 HOUR)`;
+
+async function brindeProduto(idEstab) {
+    const fixo = Number(process.env.PROMO_BRINDE_PRODUTO_ID) || 0;
+    const r = await executeQuery(
+        `SELECT id_produto, nome, preco, qtd FROM produto
+          WHERE id_estabelecimento = ? AND ${fixo ? 'id_produto = ?' : "nome LIKE ?"} LIMIT 1`,
+        [idEstab, fixo || 'Adicional de batata%']);
+    const prod = r[0];
+    return prod && (prod.qtd === null || Number(prod.qtd) > 0) ? prod : null;
+}
+
+// Devolve o brinde disponível para o telefone (reaproveita o que ainda está válido) ou null
+async function brindeOferecer(idEstab, telefone) {
+    await brindeTabela;
+    const fones = waVariantesBR(waNormalizarTelefone(telefone));
+    const prod = await brindeProduto(idEstab);
+    if (!prod) return null;
+
+    const brindes = await executeQuery(
+        `SELECT b.token, b.tipo, b.id_pedido, (b.expira_em > NOW()) AS valido,
+                (b.criado_em > NOW() - INTERVAL 30 DAY) AS recente, (${BRINDE_USADO}) AS usado
+           FROM promo_brinde b LEFT JOIN pedido p ON p.id_pedido = b.id_pedido
+          WHERE b.id_estabelecimento = ? AND b.telefone IN (?) ORDER BY b.id DESC`,
+        [idEstab, fones]);
+    const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado));
+    if (aberto) return { token: aberto.token, tipo: aberto.tipo, nome: prod.nome };
+
+    const ultimoPremio = Math.max(0, ...brindes.filter(b => Number(b.usado)).map(b => b.id_pedido));
+    const candidatos = await executeQuery(
+        `SELECT id_pedido, status, fone_cliente FROM pedido
+          WHERE id_estabelecimento = ? AND status <> 'C'
+            AND RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(fone_cliente,' ',''),'-',''),'(',''),')',''), 8) = ?`,
+        [idEstab, fones[0].slice(-8)]);
+    const pedidos = candidatos.filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)));
+
+    let tipo = null;
+    if (!pedidos.length) {
+        if (!brindes.some(b => b.tipo === 'NOVO' && Number(b.recente))) tipo = 'NOVO';
+    } else if (pedidos.filter(p => p.status === 'F' && p.id_pedido > ultimoPremio).length >= BRINDE_A_CADA) {
+        tipo = 'FIDELIDADE';
+    }
+    if (!tipo) return null;
+
+    const token = crypto.randomBytes(12).toString('hex');
+    await executeQuery(
+        `INSERT INTO promo_brinde (id_estabelecimento, token, telefone, tipo, id_produto, criado_em, expira_em)
+         VALUES (?, ?, ?, ?, ?, NOW(), NOW() + INTERVAL ? MINUTE)`,
+        [idEstab, token, fones[0], tipo, prod.id_produto, BRINDE_MINUTOS]);
+    return { token, tipo, nome: prod.nome };
+}
+
+// Confere o token. "folga" = segundos tolerados após expirar (tempo de enviar o pedido)
+async function brindeConsultar(token, telefone, folga = 0) {
+    await brindeTabela;
+    const r = await executeQuery(
+        `SELECT b.*, TIMESTAMPDIFF(SECOND, NOW(), b.expira_em) AS seg, (${BRINDE_USADO}) AS usado,
+                pr.nome, pr.preco, e.slug
+           FROM promo_brinde b
+           INNER JOIN produto pr ON pr.id_produto = b.id_produto
+           INNER JOIN estabelecimento e ON e.id_estabelecimento = b.id_estabelecimento
+           LEFT JOIN pedido p ON p.id_pedido = b.id_pedido
+          WHERE b.token = ? LIMIT 1`, [String(token || '').slice(0, 40)]);
+    const b = r[0];
+    if (!b || Number(b.usado) || Number(b.seg) + folga <= 0) return { motivo: 'expirado' };
+    if (telefone && !waVariantesBR(waNormalizarTelefone(telefone)).includes(b.telefone)) return { motivo: 'telefone' };
+    return { b };
+}
+
+// Chamado na criação do pedido: entra como item de valor ZERO (não mexe em totais nem no Pix)
+async function brindeAplicar(token, idPedido, idEstab, telefone, pagouPix) {
+    if (!token || !telefone) return;
+    const { b } = await brindeConsultar(token, telefone, 120);
+    if (!b || b.id_estabelecimento !== idEstab || (b.tipo === 'FIDELIDADE' && !pagouPix)) return;
+    const upd = await executeQuery(
+        'UPDATE promo_brinde SET id_pedido = ?, usado_em = NOW() WHERE id = ? AND id_pedido <=> ?',
+        [idPedido, b.id, b.id_pedido]);
+    if (!upd.affectedRows) return;
+    await executeQuery(
+        'INSERT INTO pedido_item (id_pedido, id_produto, qtd, vl_unitario, vl_total, observacao) VALUES (?, ?, 1, 0, 0, ?)',
+        [idPedido, b.id_produto, 'BRINDE GRÁTIS']);
+}
+
+app.get('/cardapio_digital/:slug/brinde', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const { b, motivo } = await brindeConsultar(req.query.token, req.query.fone);
+        if (!b || String(b.slug).toLowerCase() !== String(req.params.slug).toLowerCase())
+            return res.json({ valido: false, motivo: motivo || 'expirado' });
+        return res.json({ valido: true, nome: b.nome, preco: Number(b.preco), segundos: Number(b.seg), so_pix: b.tipo === 'FIDELIDADE' });
+    } catch (e) {
+        console.error('[Brinde]', e.message);
+        return res.status(500).json({ error: 'Erro ao consultar o brinde.' });
+    }
+});
+
 async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
     const ant = await executeQuery(
         'SELECT saudacao_enviada_em FROM whatsapp_contato_recente WHERE id_estabelecimento = ? AND telefone = ? LIMIT 1',
@@ -7875,7 +7997,27 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
             'Recebemos sua mensagem e já já um atendente te responde. 😊'
         ];
         if (loja.slug) {
-            linhas.push('', `Se preferir, também dá pra ver o cardápio e pedir por aqui: ${WA_URL_CARDAPIO(loja.slug)}`);
+            let brinde = null;
+            try {
+                const hs = await executeQuery('SELECT horario_abertura, horario_fechamento, fuso_horario_cidade FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
+                const semana = await carregarHorariosSemana(idEstab, hs[0].horario_abertura, hs[0].horario_fechamento);
+                // loja fechada não oferece: o prazo venceria antes de dar para pedir
+                if (avaliarHorarioAgora(semana, agoraNoFuso(hs[0].fuso_horario_cidade)).aberto) {
+                    brinde = await brindeOferecer(idEstab, telefone);
+                }
+            } catch (e) {
+                console.error('[Brinde] Falha ao oferecer:', e.message);
+            }
+            if (brinde) {
+                linhas.push('',
+                    brinde.tipo === 'NOVO'
+                        ? `🍟 *Presente de boas-vindas:* ${brinde.nome} GRÁTIS no seu primeiro pedido pelo cardápio digital.`
+                        : `🍟 *Você ganhou!* Já são ${BRINDE_A_CADA} pedidos: ${brinde.nome} GRÁTIS pedindo pelo cardápio digital e pagando no *Pix*.`,
+                    `⏱️ Vale só por *${BRINDE_MINUTOS} minutos*:`,
+                    `${WA_URL_CARDAPIO(loja.slug)}?brinde=${brinde.token}`);
+            } else {
+                linhas.push('', `Quer atendimento mais rápido? Peça pelo cardápio digital: ${WA_URL_CARDAPIO(loja.slug)}`);
+            }
         }
         await sock.sendMessage(jid, { text: linhas.join('\n') });
     } catch (e) {
