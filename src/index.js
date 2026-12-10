@@ -1201,15 +1201,13 @@ app.get("/pedidos/itens", token.ValidateJWT, function (request, response) {
           if (err) {
               return response.status(500).send(err);
           } else {
-              let id_pedidos = [];
-              let pedidos = [];
+              // Agrupa em uma única passada (Map), sem travar o servidor
+              const mapa = new Map();
 
-              // Criar a lista de pedidos sem duplicação
               result.forEach((ped) => {
-                  if (!id_pedidos.includes(ped.id_pedido)) {
-                      id_pedidos.push(ped.id_pedido);
-
-                      pedidos.push({
+                  let pedido = mapa.get(ped.id_pedido);
+                  if (!pedido) {
+                      pedido = {
                           id_pedido: ped.id_pedido,
                           dt_pedido: ped.dt_pedido,
                           status: ped.status,
@@ -1221,30 +1219,23 @@ app.get("/pedidos/itens", token.ValidateJWT, function (request, response) {
                           nome_login: ped.nome_login,
                           vl_total: ped.vl_total,
                           itens: []
-                      });
+                      };
+                      mapa.set(ped.id_pedido, pedido);
                   }
+                  pedido.itens.push({
+                      id_item: ped.id_item,
+                      nome_produto: ped.nome_produto,
+                      url_foto: ped.url_foto,
+                      qtd: ped.qtd,
+                      vl_unitario: ped.vl_unitario,
+                      vl_total: ped.vl_total_item,
+                      observacao: ped.obs_item ?? null,
+                      categoria: ped.categoria ?? 'Sem Categoria',
+                      categoria_icone: ped.categoria_icone ?? null
+                  });
               });
 
-              // Adicionar os itens em cada pedido
-              pedidos.forEach((ped) => {
-                  let itens = [];
-                  result.forEach((pedResult) => {
-                      if (pedResult.id_pedido == ped.id_pedido) {
-                          itens.push({
-                              id_item: pedResult.id_item,
-                              nome_produto: pedResult.nome_produto,
-                              url_foto: pedResult.url_foto,
-                              qtd: pedResult.qtd,
-                              vl_unitario: pedResult.vl_unitario,
-                              vl_total: pedResult.vl_total_item,
-                              observacao: pedResult.obs_item ?? null,
-                              categoria: pedResult.categoria ?? 'Sem Categoria',
-                              categoria_icone: pedResult.categoria_icone ?? null
-                          });
-                      }
-                  });
-                  ped.itens = itens;
-              });
+              const pedidos = Array.from(mapa.values());
 
               return response.status(200).json(pedidos);
           }
