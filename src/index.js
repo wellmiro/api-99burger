@@ -12,6 +12,21 @@ const token = require("./token.js"); // Certifique-se que o caminho está corret
 // --- MIDDLEWARES ---
 app.use(express.json());
 
+// Remove emojis dos textos gravados no banco (colunas utf8 não aceitam 4 bytes:
+// "Incorrect string value" quando o nome do contato do WhatsApp tem emoji)
+const CAMPOS_SEM_EMOJI = ['nome_cliente', 'endereco_entrega', 'observacao'];
+const limparEmojis = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [chave, valor] of Object.entries(obj)) {
+        if (typeof valor === 'string' && CAMPOS_SEM_EMOJI.includes(chave)) {
+            obj[chave] = valor.replace(/[\u{10000}-\u{10FFFF}\u200D\uFE0F]/gu, '').trim();
+        } else {
+            limparEmojis(valor);
+        }
+    }
+};
+app.use((req, res, next) => { limparEmojis(req.body); next(); });
+
 // O CORS configurado assim está perfeito para aceitar conexões do seu Portal e App
 app.use(cors({
     origin: '*',
