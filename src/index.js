@@ -3160,6 +3160,25 @@ app.post('/pedidos/publico', async (req, res) => {
 
 
 
+    // Preço conferido no banco: adicionais só somam, então o unitário nunca pode ser menor que o do produto
+    try {
+        const ids = [...new Set(p.itens.map(i => Number(i.id_produto)))];
+        const precos = await executeQuery(
+            `SELECT pr.id_produto, pr.preco FROM produto pr
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = pr.id_estabelecimento
+              WHERE LOWER(TRIM(e.slug)) = ? AND pr.id_produto IN (?)`, [p.slug, ids]);
+        const mapa = new Map(precos.map(r => [Number(r.id_produto), Number(r.preco)]));
+        const adulterado = p.itens.some(i => !mapa.has(Number(i.id_produto))
+            || Number(i.vl_unitario) < mapa.get(Number(i.id_produto)) - 0.009
+            || Math.abs(Number(i.vl_unitario) * Number(i.qtd) - Number(i.vl_total)) > 0.02);
+        if (adulterado) {
+            return res.status(400).json({ error: 'Os preços do cardápio mudaram. Esvazie a sacola e adicione os itens novamente.' });
+        }
+    } catch (e) {
+        console.error('[Pedido] Falha ao conferir preços:', e.message);
+        return res.status(500).json({ error: 'Não foi possível conferir o pedido. Tente novamente.' });
+    }
+
     const chave = p.idempotency_key ? `${p.slug}:${p.idempotency_key}` : null;
 
     // Já existe (ou está sendo criado) um pedido com essa chave? Devolve o mesmo.
@@ -3267,7 +3286,7 @@ app.post('/pedidos/publico', async (req, res) => {
         }
 
         // Brinde: falha aqui nunca derruba o pedido
-        await brindeAplicar(p.brinde_token, idPedido, id_estabelecimento, p.fone_cliente, !!mp_payment_id)
+        await brindeAplicar(p.brinde_token, idPedido, id_estabelecimento, p.fone_cliente, p.vl_subtotal)
             .catch(e => console.error('[Brinde] Falha ao aplicar:', e.message));
 
         return idPedido;
@@ -3402,7 +3421,7 @@ const atualizarStatusPedido = async (req, res) => {
 
                 for (const item of itens) {
                     await executeQuery(
-                        `UPDATE produto SET qtd = GREATEST(0, COALESCE(qtd, 0) - ?) WHERE id_produto = ? AND id_estabelecimento = ?`,
+                        `UPDATE produto SET qtd = GREATEST(0, COALESCE(qtd, 0) - ?) WHERE id_produto = ? AND id_estabelecimento = ? AND qtd IS NOT NULL`,
                         [item.qtd_item, item.id_produto, id_estabelecimento]
                     );
                 }
@@ -7844,78 +7863,173 @@ async function waTratarMensagem(sessao, sock, B, msg) {
     await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome);
 }
 
-// ================== BRINDE (adicional de batata) ==================
-// NOVO: nunca pediu. FIDELIDADE: 5 pedidos finalizados desde o último brinde (só no Pix).
-const BRINDE_MINUTOS = Number(process.env.PROMO_BRINDE_MINUTOS) || 10;
+// ================== BRINDE (migração para o Cardápio Digital) ==================
+// NOVO: nunca finalizou pedido pelo Cardápio Digital. FIDELIDADE: a cada 5 pedidos digitais.
+// O item é escolhido sozinho. promo_brinde_item é OPCIONAL: ativo=0 bloqueia, ativo=1 libera, padrao=1 prioriza.
+const BRINDE_MINUTOS = Number(process.env.PROMO_BRINDE_MINUTOS) || 25;
 const BRINDE_A_CADA = 5;
+const BRINDE_PRECO_MAX = 15;   // nunca dá item mais caro que isso
+const BRINDE_FATOR = 5;        // pedido mínimo >= 5x o preço do brinde (brinde <= 20%)
 
-const brindeTabela = executeQuery(`
-    CREATE TABLE IF NOT EXISTS promo_brinde (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        id_estabelecimento INT NOT NULL,
-        token VARCHAR(40) NOT NULL UNIQUE,
-        telefone VARCHAR(25) NOT NULL,
-        tipo VARCHAR(12) NOT NULL,
-        id_produto INT NOT NULL,
-        criado_em DATETIME NOT NULL,
-        expira_em DATETIME NOT NULL,
-        id_pedido INT NULL,
-        usado_em DATETIME NULL,
-        KEY idx_brinde_fone (id_estabelecimento, telefone)
-    )`).catch(e => console.error('[Brinde] Falha ao criar tabela:', e.message));
+// Só entra sozinho o que está na lista segura; álcool e fumo nunca entram, nem cadastrados à mão
+const BRINDE_SEGURO = /batata|catupiry|cheddar|coca|guaran|fanta|sprite|tu[i]?ba[ií]na|refri|suco|[aá]gua|a[çc]a[ií]|pastel|pudim|brigadeiro|sorvete/i;
+const BRINDE_PROIBIDO = /cerveja|chopp|lat[aã]o|long ?neck|skol|brahma|itaipava|heineken|budweiser|amstel|whisk|vodka|vinho|pinga|cacha[çc]a|cop[aã]o|\bdose\b|\bgin\b|\brum\b|\bice\b|conhaque|campari|catuaba|corote|licor|tequila|destilad|alco[oó]l|cigarr|tabac|palheiro|isqueiro|narguil|ess[eê]ncia/i;
+
+// Pedido feito pelo cardápio digital (o PDV via WhatsApp usa 'wa-')
+const SQL_DIGITAL = `session_id IS NOT NULL AND session_id <> '' AND session_id NOT LIKE 'wa-%'`;
+// Só entrega ou retirada (mesa/salão fica fora)
+const SQL_SEM_MESA = `COALESCE(numero_mesa, 0) = 0 AND UPPER(COALESCE(local_consumo, '')) NOT REGEXP 'MESA|SALAO|SALÃO|^LOCAL'`;
+const SQL_FONE8 = `RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(fone_cliente,' ',''),'-',''),'(',''),')',''), 8) = ?`;
+
+const brindeTabela = (async () => {
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS promo_brinde (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            id_estabelecimento INT NOT NULL,
+            token VARCHAR(40) NOT NULL UNIQUE,
+            telefone VARCHAR(25) NOT NULL,
+            tipo VARCHAR(12) NOT NULL,
+            id_produto INT NOT NULL,
+            criado_em DATETIME NOT NULL,
+            expira_em DATETIME NOT NULL,
+            id_pedido INT NULL,
+            usado_em DATETIME NULL,
+            KEY idx_brinde_fone (id_estabelecimento, telefone)
+        )`);
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS promo_brinde_item (
+            id_estabelecimento INT NOT NULL,
+            id_produto INT NOT NULL,
+            padrao TINYINT NOT NULL DEFAULT 0,
+            ativo TINYINT NOT NULL DEFAULT 1,
+            PRIMARY KEY (id_estabelecimento, id_produto)
+        )`);
+    // Colunas novas (ignora se já existirem)
+    for (const sql of [
+        'ALTER TABLE estabelecimento ADD COLUMN brinde_valor_minimo DECIMAL(10,2) NOT NULL DEFAULT 40',
+        'ALTER TABLE promo_brinde ADD COLUMN valor_minimo DECIMAL(10,2) NOT NULL DEFAULT 0'
+    ]) {
+        try { await executeQuery(sql); }
+        catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') throw e; }
+    }
+})().catch(e => console.error('[Brinde] Falha ao preparar tabelas:', e.message));
 
 // Brinde "gasto": ligado a pedido não cancelado (Pix não pago libera depois de 1h)
 const BRINDE_USADO = `b.id_pedido IS NOT NULL AND p.status <> 'C'
     AND NOT (p.status = 'W' AND b.usado_em < NOW() - INTERVAL 1 HOUR)`;
 
-async function brindeProduto(idEstab) {
-    const fixo = Number(process.env.PROMO_BRINDE_PRODUTO_ID) || 0;
-    const r = await executeQuery(
-        `SELECT id_produto, nome, preco, qtd FROM produto
-          WHERE id_estabelecimento = ? AND ${fixo ? 'id_produto = ?' : "nome LIKE ?"} LIMIT 1`,
-        [idEstab, fixo || 'Adicional de batata%']);
-    const prod = r[0];
-    return prod && (prod.qtd === null || Number(prod.qtd) > 0) ? prod : null;
+// Produtos que podem virar brinde, já na ordem de preferência para quem não tem favorito
+async function brindeCandidatos(idEstab) {
+    const rows = await executeQuery(
+        `SELECT pr.id_produto, pr.nome, pr.preco, c.descricao AS categoria, bi.ativo, bi.padrao,
+                (SELECT COUNT(*) FROM pedido_item pi WHERE pi.id_produto = pr.id_produto) AS vendas
+           FROM produto pr
+           LEFT JOIN produto_categoria c ON c.id_categoria = pr.id_categoria
+           LEFT JOIN promo_brinde_item bi
+                  ON bi.id_estabelecimento = pr.id_estabelecimento AND bi.id_produto = pr.id_produto
+          WHERE pr.id_estabelecimento = ? AND pr.preco > 0 AND pr.preco <= ?
+            AND (pr.qtd IS NULL OR pr.qtd > 0)
+            AND NOT EXISTS (SELECT 1 FROM produto_opcao o WHERE o.id_produto = pr.id_produto
+                             AND o.ind_ativo = 'S' AND o.ind_obrigatorio = 'S')`,
+        [idEstab, BRINDE_PRECO_MAX]);
+    const batata = (r) => (/batata/i.test(r.nome) ? 1 : 0);
+    return rows
+        .filter(r => !BRINDE_PROIBIDO.test(`${r.nome} ${r.categoria || ''}`))
+        .filter(r => r.ativo === null ? BRINDE_SEGURO.test(r.nome) : Number(r.ativo) === 1)
+        .sort((x, y) => (Number(y.padrao) || 0) - (Number(x.padrao) || 0)
+            || batata(y) - batata(x)
+            || Number(x.preco) - Number(y.preco)
+            || Number(y.vendas) - Number(x.vendas));
 }
 
-// Devolve o brinde disponível para o telefone (reaproveita o que ainda está válido) ou null
-async function brindeOferecer(idEstab, telefone) {
-    await brindeTabela;
-    const fones = waVariantesBR(waNormalizarTelefone(telefone));
-    const prod = await brindeProduto(idEstab);
-    if (!prod) return null;
+// Pedidos de entrega/retirada do telefone (confere DDD pelas variantes)
+async function brindePedidos(idEstab, fones) {
+    const r = await executeQuery(
+        `SELECT id_pedido, status, vl_total, fone_cliente, (${SQL_DIGITAL}) AS digital
+           FROM pedido
+          WHERE id_estabelecimento = ? AND status <> 'C' AND ${SQL_SEM_MESA} AND ${SQL_FONE8}
+          ORDER BY id_pedido DESC`,
+        [idEstab, fones[0].slice(-8)]);
+    return r.filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)));
+}
 
-    const brindes = await executeQuery(
-        `SELECT b.token, b.tipo, b.id_pedido, (b.expira_em > NOW()) AS valido,
+async function brindeHistorico(idEstab, fones) {
+    return executeQuery(
+        `SELECT b.token, b.tipo, b.id_produto, b.valor_minimo, b.id_pedido, (b.expira_em > NOW()) AS valido,
                 (b.criado_em > NOW() - INTERVAL 30 DAY) AS recente, (${BRINDE_USADO}) AS usado
            FROM promo_brinde b LEFT JOIN pedido p ON p.id_pedido = b.id_pedido
           WHERE b.id_estabelecimento = ? AND b.telefone IN (?) ORDER BY b.id DESC`,
         [idEstab, fones]);
-    const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado));
-    if (aberto) return { token: aberto.token, tipo: aberto.tipo, nome: prod.nome };
+}
 
-    const ultimoPremio = Math.max(0, ...brindes.filter(b => Number(b.usado)).map(b => b.id_pedido));
-    const candidatos = await executeQuery(
-        `SELECT id_pedido, status, fone_cliente FROM pedido
-          WHERE id_estabelecimento = ? AND status <> 'C'
-            AND RIGHT(REPLACE(REPLACE(REPLACE(REPLACE(fone_cliente,' ',''),'-',''),'(',''),')',''), 8) = ?`,
-        [idEstab, fones[0].slice(-8)]);
-    const pedidos = candidatos.filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)));
+// Quantos pedidos digitais faltam para o próximo presente (null = ainda não estreou)
+function brindeFaltam(pedidos, brindes) {
+    const finalizados = pedidos.filter(p => p.status === 'F' && Number(p.digital));
+    if (!finalizados.length) return null;
+    const ultimo = brindes.filter(b => Number(b.usado)).sort((x, y) => y.id_pedido - x.id_pedido)[0];
+    const contados = !ultimo ? finalizados
+        : finalizados.filter(p => ultimo.tipo === 'NOVO' ? p.id_pedido >= ultimo.id_pedido : p.id_pedido > ultimo.id_pedido);
+    return Math.max(0, BRINDE_A_CADA - contados.length);
+}
+
+// Favorito do cliente (2+ vezes e em 40% dos últimos 10 pedidos); senão o padrão
+async function brindeEscolher(idEstab, pedidos, base) {
+    const candidatos = await brindeCandidatos(idEstab);
+    if (!candidatos.length) return null;
+    const minimoDe = (prod) => Math.max(base, Math.ceil(Number(prod.preco) * BRINDE_FATOR / 5) * 5);
+    const ultimos = pedidos.filter(p => p.status === 'F').slice(0, 10);
+    let escolhido = candidatos[0];
+    if (ultimos.length) {
+        const ticket = ultimos.reduce((acc, p) => acc + Number(p.vl_total || 0), 0) / ultimos.length;
+        const vezes = await executeQuery(
+            `SELECT id_produto, COUNT(DISTINCT id_pedido) AS n FROM pedido_item
+              WHERE id_pedido IN (?) AND vl_unitario > 0 GROUP BY id_produto ORDER BY n DESC`,
+            [ultimos.map(p => p.id_pedido)]);
+        for (const v of vezes) {
+            if (Number(v.n) < 2 || Number(v.n) / ultimos.length < 0.4) continue;
+            const prod = candidatos.find(c => c.id_produto === v.id_produto);
+            // o ticket dele precisa alcançar o mínimo (com 25% de folga)
+            if (prod && ticket * 1.25 >= minimoDe(prod)) { escolhido = prod; break; }
+        }
+    }
+    return { prod: escolhido, minimo: minimoDe(escolhido) };
+}
+
+// Devolve { brinde, faltam } para o telefone (reaproveita o brinde que ainda está válido)
+async function brindeOferecer(idEstab, telefone) {
+    await brindeTabela;
+    const fones = waVariantesBR(waNormalizarTelefone(telefone));
+    const brindes = await brindeHistorico(idEstab, fones);
+    const pedidos = await brindePedidos(idEstab, fones);
+    const faltam = brindeFaltam(pedidos, brindes);
+
+    const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado));
+    if (aberto) {
+        const pr = await executeQuery('SELECT nome, qtd FROM produto WHERE id_produto = ?', [aberto.id_produto]);
+        if (pr[0] && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
+            return { faltam, brinde: { token: aberto.token, tipo: aberto.tipo, nome: pr[0].nome, minimo: Number(aberto.valor_minimo) } };
+        }
+    }
 
     let tipo = null;
-    if (!pedidos.length) {
-        if (!brindes.some(b => b.tipo === 'NOVO' && Number(b.recente))) tipo = 'NOVO';
-    } else if (pedidos.filter(p => p.status === 'F' && p.id_pedido > ultimoPremio).length >= BRINDE_A_CADA) {
+    if (faltam === null) {
+        // boas-vindas: 1 vez usada por telefone; se venceu sem uso, só repete após 30 dias
+        if (!brindes.some(b => b.tipo === 'NOVO' && (Number(b.usado) || Number(b.recente)))) tipo = 'NOVO';
+    } else if (faltam === 0) {
         tipo = 'FIDELIDADE';
     }
-    if (!tipo) return null;
+    if (!tipo) return { faltam, brinde: null };
+
+    const est = await executeQuery('SELECT brinde_valor_minimo FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
+    const escolha = await brindeEscolher(idEstab, pedidos, Number(est[0]?.brinde_valor_minimo) || 40);
+    if (!escolha) return { faltam, brinde: null };
 
     const token = crypto.randomBytes(12).toString('hex');
     await executeQuery(
-        `INSERT INTO promo_brinde (id_estabelecimento, token, telefone, tipo, id_produto, criado_em, expira_em)
-         VALUES (?, ?, ?, ?, ?, NOW(), NOW() + INTERVAL ? MINUTE)`,
-        [idEstab, token, fones[0], tipo, prod.id_produto, BRINDE_MINUTOS]);
-    return { token, tipo, nome: prod.nome };
+        `INSERT INTO promo_brinde (id_estabelecimento, token, telefone, tipo, id_produto, valor_minimo, criado_em, expira_em)
+         VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW() + INTERVAL ? MINUTE)`,
+        [idEstab, token, fones[0], tipo, escolha.prod.id_produto, escolha.minimo, BRINDE_MINUTOS]);
+    return { faltam, brinde: { token, tipo, nome: escolha.prod.nome, minimo: escolha.minimo } };
 }
 
 // Confere o token. "folga" = segundos tolerados após expirar (tempo de enviar o pedido)
@@ -7923,7 +8037,7 @@ async function brindeConsultar(token, telefone, folga = 0) {
     await brindeTabela;
     const r = await executeQuery(
         `SELECT b.*, TIMESTAMPDIFF(SECOND, NOW(), b.expira_em) AS seg, (${BRINDE_USADO}) AS usado,
-                pr.nome, pr.preco, e.slug
+                pr.nome, pr.preco, pr.qtd AS estoque, e.slug
            FROM promo_brinde b
            INNER JOIN produto pr ON pr.id_produto = b.id_produto
            INNER JOIN estabelecimento e ON e.id_estabelecimento = b.id_estabelecimento
@@ -7931,15 +8045,16 @@ async function brindeConsultar(token, telefone, folga = 0) {
           WHERE b.token = ? LIMIT 1`, [String(token || '').slice(0, 40)]);
     const b = r[0];
     if (!b || Number(b.usado) || Number(b.seg) + folga <= 0) return { motivo: 'expirado' };
+    if (b.estoque !== null && Number(b.estoque) <= 0) return { motivo: 'esgotado' };
     if (telefone && !waVariantesBR(waNormalizarTelefone(telefone)).includes(b.telefone)) return { motivo: 'telefone' };
     return { b };
 }
 
 // Chamado na criação do pedido: entra como item de valor ZERO (não mexe em totais nem no Pix)
-async function brindeAplicar(token, idPedido, idEstab, telefone, pagouPix) {
+async function brindeAplicar(token, idPedido, idEstab, telefone, subtotal) {
     if (!token || !telefone) return;
     const { b } = await brindeConsultar(token, telefone, 120);
-    if (!b || b.id_estabelecimento !== idEstab || (b.tipo === 'FIDELIDADE' && !pagouPix)) return;
+    if (!b || b.id_estabelecimento !== idEstab || Number(subtotal) + 0.009 < Number(b.valor_minimo)) return;
     const upd = await executeQuery(
         'UPDATE promo_brinde SET id_pedido = ?, usado_em = NOW() WHERE id = ? AND id_pedido <=> ?',
         [idPedido, b.id, b.id_pedido]);
@@ -7952,10 +8067,24 @@ async function brindeAplicar(token, idPedido, idEstab, telefone, pagouPix) {
 app.get('/cardapio_digital/:slug/brinde', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
+        await brindeTabela;
+        const slug = String(req.params.slug).toLowerCase();
+        let faltam = null;
+        const fone = waNormalizarTelefone(req.query.fone);
+        if (waTelefoneValido(fone)) {
+            const est = await executeQuery('SELECT id_estabelecimento FROM estabelecimento WHERE LOWER(TRIM(slug)) = ?', [slug]);
+            if (est[0]) {
+                const fones = waVariantesBR(fone);
+                faltam = brindeFaltam(await brindePedidos(est[0].id_estabelecimento, fones),
+                    await brindeHistorico(est[0].id_estabelecimento, fones));
+            }
+        }
+        const base = { faltam, meta: BRINDE_A_CADA };
+        if (!req.query.token) return res.json({ ...base, valido: false });
         const { b, motivo } = await brindeConsultar(req.query.token, req.query.fone);
-        if (!b || String(b.slug).toLowerCase() !== String(req.params.slug).toLowerCase())
-            return res.json({ valido: false, motivo: motivo || 'expirado' });
-        return res.json({ valido: true, nome: b.nome, preco: Number(b.preco), segundos: Number(b.seg), so_pix: b.tipo === 'FIDELIDADE' });
+        if (!b || String(b.slug).toLowerCase() !== slug)
+            return res.json({ ...base, valido: false, motivo: motivo || 'expirado' });
+        return res.json({ ...base, valido: true, nome: b.nome, preco: Number(b.preco), minimo: Number(b.valor_minimo), segundos: Number(b.seg) });
     } catch (e) {
         console.error('[Brinde]', e.message);
         return res.status(500).json({ error: 'Erro ao consultar o brinde.' });
@@ -7989,12 +8118,13 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
         ];
         if (loja.slug) {
             let brinde = null;
+            let faltam = null;
             try {
                 const hs = await executeQuery('SELECT horario_abertura, horario_fechamento, fuso_horario_cidade FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
                 const semana = await carregarHorariosSemana(idEstab, hs[0].horario_abertura, hs[0].horario_fechamento);
                 // loja fechada não oferece: o prazo venceria antes de dar para pedir
                 if (avaliarHorarioAgora(semana, agoraNoFuso(hs[0].fuso_horario_cidade)).aberto) {
-                    brinde = await brindeOferecer(idEstab, telefone);
+                    ({ brinde, faltam } = await brindeOferecer(idEstab, telefone));
                 }
             } catch (e) {
                 console.error('[Brinde] Falha ao oferecer:', e.message);
@@ -8002,12 +8132,14 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
             if (brinde) {
                 linhas.push('',
                     brinde.tipo === 'NOVO'
-                        ? `🍟 *Presente de boas-vindas:* ${brinde.nome} GRÁTIS no seu primeiro pedido pelo cardápio digital.`
-                        : `🍟 *Você ganhou!* Já são ${BRINDE_A_CADA} pedidos: ${brinde.nome} GRÁTIS pedindo pelo cardápio digital e pagando no *Pix*.`,
+                        ? `🎁 *Presente de boas-vindas:* ${brinde.nome} GRÁTIS no cardápio digital!`
+                        : `🎉 *Presente surpresa liberado:* ${brinde.nome} GRÁTIS pelo cardápio digital!`,
+                    `Em pedidos a partir de R$ ${brinde.minimo.toFixed(2).replace('.', ',')} (sem contar a entrega). Pague como preferir.`,
                     `⏱️ Vale só por *${BRINDE_MINUTOS} minutos*:`,
                     `${WA_URL_CARDAPIO(loja.slug)}?brinde=${brinde.token}`);
             } else {
                 linhas.push('', `Quer atendimento mais rápido? Peça pelo cardápio digital: ${WA_URL_CARDAPIO(loja.slug)}`);
+                if (faltam > 0) linhas.push(`🎁 Faltam ${faltam} pedido(s) pelo cardápio para o seu próximo presente surpresa!`);
             }
         }
         await sock.sendMessage(jid, { text: linhas.join('\n') });
