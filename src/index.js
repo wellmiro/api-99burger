@@ -3109,10 +3109,32 @@ const TTL_IDEMPOTENCIA_MS = 10 * 60 * 1000;
 
 // ===================================================================================
 // OFERTA NA SACOLA (order bump)
-// A) falta até 20% para a meta (brinde ativo OU R$ 45): sugere item a preço normal
-// B) subtotal >= R$ 45: 1 item com 20% OFF, de um tipo diferente do que domina a sacola
+// A) falta até 20% para o mínimo do brinde ativo: sugere item a preço normal
+// B) subtotal >= 80% do ticket médio do cliente: 1 item com 20% OFF, de tipo diferente do que domina a sacola
 // ===================================================================================
-const OFERTA_META = 45;
+const OFERTA_TICKET_PADRAO = 25;   // só para quem nunca finalizou pedido
+const OFERTA_TOLERANCIA = 0.8;     // vale a partir de 80% do ticket médio
+
+// Ticket médio individual (AVG do subtotal dos pedidos finalizados daquele telefone, nesta loja)
+async function ticketMedioCliente(idEstab, telefone) {
+    const fone = waNormalizarTelefone(telefone);
+    if (!waTelefoneValido(fone)) return OFERTA_TICKET_PADRAO;
+    const fones = waVariantesBR(fone);
+    const linhas = await executeQuery(
+        `SELECT fone_cliente,
+                COALESCE(NULLIF(vl_subtotal, 0), vl_total - COALESCE(vl_entrega, 0)) AS subtotal
+           FROM pedido
+          WHERE id_estabelecimento = ? AND status = 'F' AND ${SQL_FONE8}`,
+        [idEstab, fones[0].slice(-8)]);
+    const valores = linhas
+        .filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)))
+        .map(p => Number(p.subtotal))
+        .filter(v => v > 0);
+    if (!valores.length) return OFERTA_TICKET_PADRAO;
+    return Math.round(valores.reduce((a, v) => a + v, 0) / valores.length * 100) / 100;
+}
+
+const ofertaMinimoCentavos = (meta) => Math.round(emCentavos(meta) * OFERTA_TOLERANCIA);
 const OFERTA_TAG = 'DESCONTO_20';
 const OFERTA_OBS = 'OFERTA 20% OFF';
 const OFERTA_TABACO = /cigarr|tabac|palheiro|isqueiro|narguil|ess[eê]ncia/i;
@@ -3203,19 +3225,17 @@ app.post('/pedidos/oferta-sacola', async (req, res) => {
             if (b && b.id_estabelecimento === idEstab) brinde = b;
         }
 
-        const quase = (meta) => subtotal < meta && emCentavos(subtotal) >= Math.round(emCentavos(meta) * 0.8);
         const minimoBrinde = brinde ? Number(brinde.valor_minimo) : 0;
-        let meta = null;
-        let liberaBrinde = false;
-        if (brinde && quase(minimoBrinde)) {
-            meta = minimoBrinde;
-            liberaBrinde = true;
-        } else if (quase(OFERTA_META)) {
-            meta = OFERTA_META;
-        }
+        const liberaBrinde = minimoBrinde > 0 && subtotal < minimoBrinde
+            && emCentavos(subtotal) >= ofertaMinimoCentavos(minimoBrinde);
+        const meta = liberaBrinde ? minimoBrinde : null;
 
         const jaTemOferta = itens_carrinho.some(i => i.oferta === OFERTA_TAG);
-        if (meta === null && (subtotal < OFERTA_META || jaTemOferta)) return res.json({ tipo_oferta: null });
+        if (meta === null) {
+            if (jaTemOferta) return res.json({ tipo_oferta: null });
+            const ticket = await ticketMedioCliente(idEstab, telefone);
+            if (emCentavos(subtotal) < ofertaMinimoCentavos(ticket)) return res.json({ tipo_oferta: null });
+        }
 
         const catalogo = await ofertaCatalogo(idEstab);
         const historico = await ofertaHistorico(idEstab, telefone, nome_cliente);
@@ -3269,7 +3289,7 @@ app.post('/pedidos/oferta-sacola', async (req, res) => {
 });
 
 // Conferência de preços usada pelo /pix/gerar e pelo /pedidos/publico. Devolve a mensagem de erro ou null.
-async function conferirPrecosItens(slug, itens) {
+async function conferirPrecosItens(slug, itens, telefone, exigirMeta = true) {
     const msgPreco = 'Os preços do cardápio mudaram. Esvazie a sacola e adicione os itens novamente.';
     const msgOferta = 'A oferta de 20% OFF não é mais válida. Remova o item promocional e tente de novo.';
 
@@ -3299,7 +3319,11 @@ async function conferirPrecosItens(slug, itens) {
     }
     if (!promo.length) return null;
 
-    if (promo.length > 1 || Number(promo[0].qtd) !== 1 || baseCents < emCentavos(OFERTA_META)) return msgOferta;
+    if (promo.length > 1 || Number(promo[0].qtd) !== 1 || !(baseCents > 0)) return msgOferta;
+    if (exigirMeta) {
+        const metaMinima = await ticketMedioCliente(est[0].id_estabelecimento, telefone);
+        if (baseCents < ofertaMinimoCentavos(metaMinima)) return msgOferta;
+    }
     const prod = (await ofertaCatalogo(est[0].id_estabelecimento))
         .find(p => p.id_produto === Number(promo[0].id_produto));
     if (!prod || !prod.disponivel || prod.preco < 10) return msgOferta;
@@ -3364,7 +3388,7 @@ app.post('/pedidos/publico', async (req, res) => {
 
     // Preço conferido no banco (inclui a regra do item com 20% OFF)
     try {
-        const erroPreco = await conferirPrecosItens(p.slug, p.itens);
+        const erroPreco = await conferirPrecosItens(p.slug, p.itens, p.fone_cliente);
         if (erroPreco) return res.status(400).json({ error: erroPreco });
     } catch (e) {
         console.error('[Pedido] Falha ao conferir preços:', e.message);
@@ -4628,7 +4652,9 @@ const pixGerarHandler = async (req, res) => {
             if (!slug || !Array.isArray(itens) || !itens.length) {
                 return res.status(400).json({ error: "Atualize a página e tente gerar o Pix novamente." });
             }
-            const erroPreco = await conferirPrecosItens(slug, itens);
+            // sem telefone no corpo não há como calcular o ticket aqui: o /pedidos/publico confere
+            const foneOferta = req.body.fone_cliente || req.body.telefone || payer?.phone;
+            const erroPreco = await conferirPrecosItens(slug, itens, foneOferta, !!foneOferta);
             if (erroPreco) return res.status(400).json({ error: erroPreco });
 
             const soma = itens.reduce((acc, i) => acc + emCentavos(i.vl_total), 0);
@@ -8084,12 +8110,15 @@ async function waTratarMensagem(sessao, sock, B, msg) {
 }
 
 // ================== BRINDE (migração para o Cardápio Digital) ==================
-// NOVO: nunca finalizou pedido pelo Cardápio Digital. FIDELIDADE: a cada 5 pedidos digitais.
+// NOVO: enquanto tiver menos de 3 pedidos finalizados no Cardápio Digital (sem valor mínimo).
+// FIDELIDADE: a partir do 3º, a cada 5 pedidos digitais, com o ticket médio do cliente como mínimo.
 // O item é escolhido sozinho. promo_brinde_item é OPCIONAL: ativo=0 bloqueia, ativo=1 libera, padrao=1 prioriza.
 const BRINDE_MINUTOS = Number(process.env.PROMO_BRINDE_MINUTOS) || 25;
 const BRINDE_A_CADA = 5;
+const BRINDE_BOAS_VINDAS = 3;  // pedidos digitais com brinde sem mínimo
+const BRINDE_HIST_MIN = 5;     // faixa do item favorito no brinde de boas-vindas
+const BRINDE_HIST_MAX = 14;
 const BRINDE_PRECO_MAX = 15;   // nunca dá item mais caro que isso
-const BRINDE_FATOR = 5;        // pedido mínimo >= 5x o preço do brinde (brinde <= 20%)
 
 // Só entra sozinho o que está na lista segura; álcool e fumo nunca entram, nem cadastrados à mão
 const BRINDE_SEGURO = /batata|catupiry|cheddar|coca|guaran|fanta|sprite|tu[i]?ba[ií]na|refri|suco|[aá]gua|a[çc]a[ií]|pastel|pudim|brigadeiro|sorvete/i;
@@ -8176,31 +8205,65 @@ async function brindePedidos(idEstab, fones) {
 async function brindeHistorico(idEstab, fones) {
     return executeQuery(
         `SELECT b.token, b.tipo, b.id_produto, b.valor_minimo, b.id_pedido, (b.expira_em > NOW()) AS valido,
-                (b.criado_em > NOW() - INTERVAL 30 DAY) AS recente, (${BRINDE_USADO}) AS usado
+                p.status AS pedido_status, (${BRINDE_USADO}) AS usado
            FROM promo_brinde b LEFT JOIN pedido p ON p.id_pedido = b.id_pedido
           WHERE b.id_estabelecimento = ? AND b.telefone IN (?) ORDER BY b.id DESC`,
         [idEstab, fones]);
 }
 
-// Quantos pedidos digitais faltam para o próximo presente (null = ainda não estreou)
+const brindeDigitaisFinalizados = (pedidos) => pedidos.filter(p => p.status === 'F' && Number(p.digital));
+
+// Brinde já preso a um pedido que ainda não foi finalizado: não libera outro em cima
+const brindeEmAndamento = (brindes) => brindes.some(b => Number(b.usado) && b.pedido_status !== 'F');
+
+// Quantos pedidos digitais faltam para a fidelidade (null = ainda na fase de boas-vindas)
 function brindeFaltam(pedidos, brindes) {
-    const finalizados = pedidos.filter(p => p.status === 'F' && Number(p.digital));
-    if (!finalizados.length) return null;
-    const ultimo = brindes.filter(b => Number(b.usado)).sort((x, y) => y.id_pedido - x.id_pedido)[0];
-    const contados = !ultimo ? finalizados
-        : finalizados.filter(p => ultimo.tipo === 'NOVO' ? p.id_pedido >= ultimo.id_pedido : p.id_pedido > ultimo.id_pedido);
+    const finalizados = brindeDigitaisFinalizados(pedidos);
+    if (finalizados.length < BRINDE_BOAS_VINDAS) return null;
+    const ultimo = brindes.filter(b => b.tipo === 'FIDELIDADE' && Number(b.usado))
+        .sort((x, y) => y.id_pedido - x.id_pedido)[0];
+    const contados = ultimo ? finalizados.filter(p => p.id_pedido > ultimo.id_pedido) : finalizados;
     return Math.max(0, BRINDE_A_CADA - contados.length);
 }
 
-// Favorito do cliente (2+ vezes e em 40% dos últimos 10 pedidos); senão o padrão
-async function brindeEscolher(idEstab, pedidos, base) {
+// Boas-vindas: item mais pedido entre R$ 5 e R$ 14; sem histórico, adicional de batata
+async function brindeBoasVindas(idEstab, pedidos) {
+    const finalizados = pedidos.filter(p => p.status === 'F');
+    if (finalizados.length) {
+        const favoritos = await executeQuery(
+            `SELECT pr.id_produto, pr.nome, pr.preco, c.descricao AS categoria,
+                    COUNT(DISTINCT pi.id_pedido) AS n
+               FROM pedido_item pi
+               INNER JOIN produto pr ON pr.id_produto = pi.id_produto
+               LEFT JOIN produto_categoria c ON c.id_categoria = pr.id_categoria
+               LEFT JOIN promo_brinde_item bi
+                      ON bi.id_estabelecimento = pr.id_estabelecimento AND bi.id_produto = pr.id_produto
+              WHERE pi.id_pedido IN (?) AND pi.vl_unitario > 0 AND pr.id_estabelecimento = ?
+                AND pr.preco BETWEEN ? AND ? AND (pr.qtd IS NULL OR pr.qtd > 0)
+                AND COALESCE(bi.ativo, 1) = 1
+                AND NOT EXISTS (SELECT 1 FROM produto_opcao o WHERE o.id_produto = pr.id_produto
+                                 AND o.ind_ativo = 'S' AND o.ind_obrigatorio = 'S')
+              GROUP BY pr.id_produto, pr.nome, pr.preco, c.descricao
+              ORDER BY n DESC, pr.preco ASC`,
+            [finalizados.map(p => p.id_pedido), idEstab, BRINDE_HIST_MIN, BRINDE_HIST_MAX]);
+        // álcool e fumo nunca saem de brinde
+        const favorito = favoritos.find(f => !BRINDE_PROIBIDO.test(`${f.nome} ${f.categoria || ''}`));
+        if (favorito) return { prod: favorito, minimo: 0 };
+    }
+    const candidatos = await brindeCandidatos(idEstab);
+    const padrao = candidatos.find(c => /adicional.*batata|batata.*adicional/i.test(c.nome))
+        || candidatos.find(c => /batata/i.test(c.nome))
+        || candidatos[0];
+    return padrao ? { prod: padrao, minimo: 0 } : null;
+}
+
+// Fidelidade: favorito recente (2+ vezes e em 40% dos últimos 10 pedidos); senão o padrão
+async function brindeFidelidade(idEstab, pedidos, telefone) {
     const candidatos = await brindeCandidatos(idEstab);
     if (!candidatos.length) return null;
-    const minimoDe = (prod) => Math.max(base, Math.ceil(Number(prod.preco) * BRINDE_FATOR / 5) * 5);
     const ultimos = pedidos.filter(p => p.status === 'F').slice(0, 10);
     let escolhido = candidatos[0];
     if (ultimos.length) {
-        const ticket = ultimos.reduce((acc, p) => acc + Number(p.vl_total || 0), 0) / ultimos.length;
         const vezes = await executeQuery(
             `SELECT id_produto, COUNT(DISTINCT id_pedido) AS n FROM pedido_item
               WHERE id_pedido IN (?) AND vl_unitario > 0 GROUP BY id_produto ORDER BY n DESC`,
@@ -8208,11 +8271,10 @@ async function brindeEscolher(idEstab, pedidos, base) {
         for (const v of vezes) {
             if (Number(v.n) < 2 || Number(v.n) / ultimos.length < 0.4) continue;
             const prod = candidatos.find(c => c.id_produto === v.id_produto);
-            // o ticket dele precisa alcançar o mínimo (com 25% de folga)
-            if (prod && ticket * 1.25 >= minimoDe(prod)) { escolhido = prod; break; }
+            if (prod) { escolhido = prod; break; }
         }
     }
-    return { prod: escolhido, minimo: minimoDe(escolhido) };
+    return { prod: escolhido, minimo: await ticketMedioCliente(idEstab, telefone) };
 }
 
 // Devolve { brinde, faltam } para o telefone (reaproveita o brinde que ainda está válido)
@@ -8223,25 +8285,23 @@ async function brindeOferecer(idEstab, telefone) {
     const pedidos = await brindePedidos(idEstab, fones);
     const faltam = brindeFaltam(pedidos, brindes);
 
-    const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado));
+    if (brindeEmAndamento(brindes)) return { faltam, brinde: null };
+    const tipo = faltam === null ? 'NOVO' : (faltam === 0 ? 'FIDELIDADE' : null);
+    if (!tipo) return { faltam, brinde: null };
+
+    // Só reaproveita se o brinde aberto seguir a regra atual
+    const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado) && b.tipo === tipo
+        && (tipo !== 'NOVO' || Number(b.valor_minimo) === 0));
     if (aberto) {
         const pr = await executeQuery('SELECT nome, qtd FROM produto WHERE id_produto = ?', [aberto.id_produto]);
         if (pr[0] && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
-            return { faltam, brinde: { token: aberto.token, tipo: aberto.tipo, nome: pr[0].nome, minimo: Number(aberto.valor_minimo) } };
+            return { faltam, brinde: { token: aberto.token, tipo, nome: pr[0].nome, minimo: Number(aberto.valor_minimo) } };
         }
     }
 
-    let tipo = null;
-    if (faltam === null) {
-        // boas-vindas: 1 vez usada por telefone; se venceu sem uso, só repete após 30 dias
-        if (!brindes.some(b => b.tipo === 'NOVO' && (Number(b.usado) || Number(b.recente)))) tipo = 'NOVO';
-    } else if (faltam === 0) {
-        tipo = 'FIDELIDADE';
-    }
-    if (!tipo) return { faltam, brinde: null };
-
-    const est = await executeQuery('SELECT brinde_valor_minimo FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
-    const escolha = await brindeEscolher(idEstab, pedidos, Number(est[0]?.brinde_valor_minimo) || 40);
+    const escolha = tipo === 'NOVO'
+        ? await brindeBoasVindas(idEstab, pedidos)
+        : await brindeFidelidade(idEstab, pedidos, telefone);
     if (!escolha) return { faltam, brinde: null };
 
     const token = crypto.randomBytes(12).toString('hex');
@@ -8275,6 +8335,13 @@ async function brindeAplicar(token, idPedido, idEstab, telefone, subtotal) {
     if (!token || !telefone) return;
     const { b } = await brindeConsultar(token, telefone, 120);
     if (!b || b.id_estabelecimento !== idEstab || Number(subtotal) + 0.009 < Number(b.valor_minimo)) return;
+
+    // Reconfere a regra na hora de aplicar (token antigo ou duas abas abertas)
+    const fones = waVariantesBR(waNormalizarTelefone(telefone));
+    const brindes = await brindeHistorico(idEstab, fones);
+    if (brindeEmAndamento(brindes.filter(x => x.id_pedido !== idPedido))) return;
+    const faltam = brindeFaltam((await brindePedidos(idEstab, fones)).filter(p => p.id_pedido !== idPedido), brindes);
+    if (b.tipo === 'NOVO' ? faltam !== null : faltam !== 0) return;
     const upd = await executeQuery(
         'UPDATE promo_brinde SET id_pedido = ?, usado_em = NOW() WHERE id = ? AND id_pedido <=> ?',
         [idPedido, b.id, b.id_pedido]);
@@ -8352,9 +8419,12 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
             if (brinde) {
                 linhas.push('',
                     brinde.tipo === 'NOVO'
-                        ? `🎁 *Presente de boas-vindas:* ${brinde.nome} GRÁTIS no cardápio digital!`
-                        : `🎉 *Presente surpresa liberado:* ${brinde.nome} GRÁTIS pelo cardápio digital!`,
-                    `Em pedidos a partir de R$ ${brinde.minimo.toFixed(2).replace('.', ',')} (sem contar a entrega). Pague como preferir.`,
+                        ? `🎁 *Brinde disponível no link:* ${brinde.nome} GRÁTIS no cardápio digital!`
+                        : `🎉 *Brinde de fidelidade no link:* ${brinde.nome} GRÁTIS pelo cardápio digital!`,
+                    brinde.minimo > 0
+                        ? `Em pedidos a partir de R$ ${brinde.minimo.toFixed(2).replace('.', ',')} (sem contar a entrega).`
+                        : 'Sem valor mínimo.',
+                    'Pague como preferir: dinheiro, cartão ou Pix na entrega.',
                     `⏱️ Vale só por *${BRINDE_MINUTOS} minutos*:`,
                     `${WA_URL_CARDAPIO(loja.slug)}?brinde=${brinde.token}`);
             } else {
@@ -9304,6 +9374,226 @@ app.post('/cardapio_digital/:slug/enderecos-cliente/liberar', async (req, res) =
     }
 });
 // ================== FIM ENDEREÇOS SALVOS ==================
+
+// ===================================================================================
+// CONFIRMAÇÃO DE ENDEREÇO PELO WHATSAPP (disparada pela Sacola do PDV)
+// ===================================================================================
+const SOL_VALIDADE_SEG = 120;
+const SOL_URL = (t) => `https://cardapio-cliente.vercel.app/localizacao?t=${t}`;
+
+const solTabela = (async () => {
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS whatsapp_endereco_solicitacao (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            token VARCHAR(40) NOT NULL UNIQUE,
+            id_estabelecimento INT NOT NULL,
+            telefone VARCHAR(25) NOT NULL,
+            status VARCHAR(12) NOT NULL DEFAULT 'PENDENTE',
+            endereco_completo VARCHAR(700) NULL,
+            vl_entrega DECIMAL(10,2) NULL,
+            latitude DECIMAL(10,8) NULL,
+            longitude DECIMAL(11,8) NULL,
+            rota VARCHAR(255) NULL,
+            criado_em DATETIME NOT NULL,
+            expira_em DATETIME NOT NULL
+        )`);
+    return true;
+})().catch(e => {
+    console.error('[Solicitação de endereço] Falha ao preparar a tabela:', e.message);
+    return false;
+});
+
+// "Rua, 12, Bairro, Cidade/UF | Ref: ..." (mesmo formato que endInterpretarTexto entende)
+function solEnderecoTexto(d) {
+    const cidade = d.cidade ? (d.uf ? `${d.cidade}/${d.uf}` : d.cidade) : '';
+    const base = [d.endereco_texto, d.numero, d.bairro, cidade].filter(Boolean).join(', ');
+    return d.referencia ? `${base} | Ref: ${d.referencia}` : base;
+}
+
+// Taxa pela mesma regra do cardápio (motorista_rota_zona). null = não deu para calcular.
+async function solTaxa(slug, lat, lng) {
+    try {
+        return (await calcularFretePorSlug(slug, Number(lat), Number(lng))).valor;
+    } catch (e) {
+        console.warn('[Solicitação de endereço] Frete não calculado:', e.message);
+        return null;
+    }
+}
+
+async function solBuscar(tokenSol) {
+    if (!(await solTabela)) throw new Error('Tabela de solicitações indisponível.');
+    const r = await executeQuery(
+        `SELECT s.*, TIMESTAMPDIFF(SECOND, NOW(), s.expira_em) AS segundos, e.nome AS loja, e.slug
+           FROM whatsapp_endereco_solicitacao s
+           INNER JOIN estabelecimento e ON e.id_estabelecimento = s.id_estabelecimento
+          WHERE s.token = ? LIMIT 1`,
+        [String(tokenSol || '').slice(0, 40)]);
+    return r[0] || null;
+}
+
+const solStatus = (s) => (s.status === 'CONFIRMADO' ? 'CONFIRMADO' : (Number(s.segundos) > 0 ? 'PENDENTE' : 'EXPIRADO'));
+
+app.post('/whatsapp/solicitar-endereco', token.ValidateJWT, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const idEstab = req.id_estabelecimento;
+        const fone = waNormalizarTelefone(req.body.telefone);
+        const foneDb = endTelefone(req.body.telefone);
+        if (!waTelefoneValido(fone) || foneDb.length < 10) {
+            return res.status(400).json({ error: 'Informe o telefone com DDD.' });
+        }
+        if (!(await solTabela)) return res.status(503).json({ error: 'Serviço de endereço indisponível.' });
+
+        const est = await executeQuery('SELECT nome, slug FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
+        if (!est.length) return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+
+        const tokenSol = crypto.randomBytes(16).toString('hex');
+        await executeQuery(
+            `INSERT INTO whatsapp_endereco_solicitacao (token, id_estabelecimento, telefone, status, criado_em, expira_em)
+             VALUES (?, ?, ?, 'PENDENTE', NOW(), NOW() + INTERVAL ? SECOND)`,
+            [tokenSol, idEstab, foneDb, SOL_VALIDADE_SEG]);
+
+        const salvos = (await enderecosProntos)
+            ? (await endListarDoCliente(idEstab, foneDb)).slice(0, END_LIMITE_LISTA)
+            : [];
+
+        const conectado = !!waSessaoConectada(idEstab);
+        const nome = endLimpar(req.body.nome_cliente, 60).split(' ')[0];
+        const texto = [
+            `Olá${nome ? ', ' + nome : ''}! 👋 Aqui é da *${est[0].nome || 'nossa lanchonete'}*.`,
+            salvos.length
+                ? 'Toque no link para confirmar o endereço salvo com 1 clique ou escolher outro local:'
+                : 'Toque no link e confirme a sua localização atual para a entrega:',
+            SOL_URL(tokenSol),
+            '⏱️ O link vale por 2 minutos.'
+        ].join('\n');
+        // sem await: o PDV recebe a resposta na hora
+        if (conectado) waEnviarTexto(idEstab, fone, texto).catch(e => console.error('[Solicitação de endereço]', e.message));
+
+        const anteriores = await Promise.all(salvos.map(async (e) => ({
+            ...endCompleto(e),
+            endereco_completo: solEnderecoTexto(e),
+            vl_entrega: await solTaxa(est[0].slug, e.latitude, e.longitude),
+            rota: `https://www.google.com/maps?q=${Number(e.latitude)},${Number(e.longitude)}`
+        })));
+
+        return res.json({
+            token: tokenSol,
+            expira_segundos: SOL_VALIDADE_SEG,
+            enderecos_anteriores: anteriores,
+            whatsapp_conectado: conectado
+        });
+    } catch (e) {
+        console.error('[Solicitação de endereço] Erro ao criar:', e.message);
+        return res.status(500).json({ error: 'Não foi possível solicitar o endereço.' });
+    }
+});
+
+app.get('/whatsapp/solicitar-endereco/:token', token.ValidateJWT, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const s = await solBuscar(req.params.token);
+        if (!s || Number(s.id_estabelecimento) !== Number(req.id_estabelecimento)) {
+            return res.status(404).json({ error: 'Solicitação não encontrada.' });
+        }
+        const num2 = (v) => (v === null ? null : Number(v));
+        return res.json({
+            status: solStatus(s),
+            endereco_completo: s.endereco_completo,
+            vl_entrega: num2(s.vl_entrega),
+            rota: s.rota,
+            latitude: num2(s.latitude),
+            longitude: num2(s.longitude)
+        });
+    } catch (e) {
+        console.error('[Solicitação de endereço] Erro no polling:', e.message);
+        return res.status(500).json({ error: 'Não foi possível consultar.' });
+    }
+});
+
+app.get('/publico/endereco-solicitacao/:token', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        if (endExcedeu(`sol-ver:${endIp(req)}`, 30, 10 * 60000)) {
+            return res.status(429).json({ error: 'Muitas consultas. Aguarde alguns minutos.' });
+        }
+        const s = await solBuscar(req.params.token);
+        if (!s) return res.status(404).json({ error: 'Link inválido.' });
+
+        const status = solStatus(s);
+        const salvos = status === 'PENDENTE' && (await enderecosProntos)
+            ? (await endListarDoCliente(s.id_estabelecimento, s.telefone)).slice(0, END_LIMITE_LISTA)
+            : [];
+        return res.json({
+            loja: s.loja,
+            slug: s.slug,
+            status,
+            expira_segundos: Math.max(0, Number(s.segundos)),
+            enderecos_salvos: salvos.map(endCompleto)
+        });
+    } catch (e) {
+        console.error('[Solicitação de endereço] Erro ao abrir o link:', e.message);
+        return res.status(500).json({ error: 'Não foi possível abrir o link.' });
+    }
+});
+
+app.post('/publico/endereco-solicitacao/:token/confirmar', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const erro = (status, msg) => res.status(status).json({ error: msg });
+    try {
+        if (endExcedeu(`sol-conf:${endIp(req)}`, 10, 10 * 60000)) {
+            return erro(429, 'Muitas tentativas. Aguarde alguns minutos.');
+        }
+        const s = await solBuscar(req.params.token);
+        if (!s) return erro(404, 'Link inválido.');
+        if (solStatus(s) === 'EXPIRADO') return erro(410, 'Este link expirou. Peça um novo para a atendente.');
+        if (solStatus(s) === 'CONFIRMADO') return erro(409, 'Este endereço já foi confirmado.');
+
+        const body = req.body || {};
+        let dados, coords;
+        if (body.id_endereco) {
+            const salvo = (await endListarDoCliente(s.id_estabelecimento, s.telefone))
+                .find(e => e.id_endereco === Number(body.id_endereco));
+            if (!salvo) return erro(404, 'Endereço não encontrado.');
+            dados = { ...salvo, endereco: salvo.endereco_texto };
+            coords = coordsValidas(salvo.latitude, salvo.longitude);
+        } else {
+            dados = { ...body, endereco: body.endereco_texto };
+            coords = coordsValidas(body.latitude, body.longitude);
+        }
+        if (!coords) return erro(400, 'Marque a localização no mapa.');
+
+        const taxa = await solTaxa(s.slug, coords.lat, coords.lng);
+        if (taxa === null) return erro(422, 'Não foi possível calcular a entrega para este local.');
+
+        const limpo = endDados(dados);
+        const completo = solEnderecoTexto(limpo) || 'Localização marcada no mapa';
+        const rota = `https://www.google.com/maps?q=${coords.lat},${coords.lng}`;
+
+        // atômico: clique duplo ou link vencido não confirmam de novo
+        const upd = await executeQuery(
+            `UPDATE whatsapp_endereco_solicitacao
+                SET status = 'CONFIRMADO', endereco_completo = ?, vl_entrega = ?, latitude = ?, longitude = ?, rota = ?
+              WHERE id = ? AND status = 'PENDENTE' AND expira_em > NOW()`,
+            [completo, taxa, coords.lat, coords.lng, rota, s.id]);
+        if (!upd.affectedRows) return erro(409, 'Este link já foi usado ou expirou.');
+
+        await salvarEnderecoCliente({
+            idEstabelecimento: s.id_estabelecimento, telefone: s.telefone,
+            latitude: coords.lat, longitude: coords.lng, dados, origem: 'WHATSAPP'
+        }).catch(e => console.error('[Endereços] Falha ao salvar:', e.message));
+
+        waEnviarTexto(s.id_estabelecimento, waNormalizarTelefone(s.telefone),
+            `✅ Endereço confirmado!\n${completo}\nTaxa de entrega: R$ ${Number(taxa).toFixed(2).replace('.', ',')}`)
+            .catch(e => console.error('[Solicitação de endereço]', e.message));
+
+        return res.json({ status: 'CONFIRMADO', endereco_completo: completo, vl_entrega: taxa, rota });
+    } catch (e) {
+        console.error('[Solicitação de endereço] Erro ao confirmar:', e.message);
+        return erro(500, 'Não foi possível confirmar agora.');
+    }
+});
+// ================== FIM CONFIRMAÇÃO DE ENDEREÇO ==================
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
