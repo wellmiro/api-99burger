@@ -9743,6 +9743,50 @@ app.get('/publico/endereco-solicitacao/:token', async (req, res) => {
     }
 });
 
+async function solResolverEnderecoPorCoords(idEstab, lat, lng) {
+    try {
+        const r = await axios.get("https://openstreetmap.org", {
+            params: { format: "jsonv2", lat, lon: lng, addressdetails: 1, "accept-language": "pt-BR" },
+            headers: { "User-Agent": "99Burger-WhatsAppLoc/1.0" },
+            timeout: 3500
+        });
+        const a = r.data && r.data.address;
+        if (a) {
+            const rua = a.road || a.pedestrian || a.path || a.hamlet || "";
+            const numero = a.house_number || "";
+            const bairro = a.suburb || a.neighbourhood || a.village || a.district || "";
+            const cidade = a.city || a.town || a.municipality || "";
+            const iso = String(a["ISO3166-2-lvl4"] || "");
+            const uf = iso.startsWith("BR-") ? iso.slice(3) : "";
+            if (rua || bairro || cidade) {
+                return { endereco: rua, numero, bairro, cidade, uf, referencia: "" };
+            }
+        }
+    } catch (e) {
+        console.warn("[Solicitação de endereço] Reverse geocode falhou, usando zona:", e.message);
+    }
+
+    // Fallback: zona mais próxima na motorista_rota_zona
+    try {
+        const zonas = await executeQuery(
+            `SELECT z.nome_zona
+               FROM motorista_rota_zona z
+               INNER JOIN motorista m ON m.id_motorista = z.id_motorista
+              WHERE m.id_estabelecimento = ? AND z.ativo = 1
+                AND z.nome_zona IS NOT NULL AND TRIM(z.nome_zona) <> ''
+              ORDER BY (POW(z.latitude - ?, 2) + POW(z.longitude - ?, 2)) ASC
+              LIMIT 1`,
+            [idEstab, lat, lng]
+        );
+        if (zonas.length) {
+            return { endereco: zonas[0].nome_zona, numero: "", bairro: "", cidade: "", uf: "", referencia: "" };
+        }
+    } catch (_) {}
+
+    return null;
+}
+
+
 app.post('/publico/endereco-solicitacao/:token/confirmar', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const erro = (status, msg) => res.status(status).json({ error: msg });
@@ -9772,7 +9816,14 @@ app.post('/publico/endereco-solicitacao/:token/confirmar', async (req, res) => {
         const taxa = await solTaxa(s.slug, coords.lat, coords.lng);
         if (taxa === null) return erro(422, 'Não foi possível calcular a entrega para este local.');
 
-        const limpo = endDados(dados);
+        let limpo = endDados(dados);
+        if (!limpo.endereco_texto) {
+            const resolvido = await solResolverEnderecoPorCoords(s.id_estabelecimento, coords.lat, coords.lng);
+            if (resolvido) {
+                dados = { ...dados, ...resolvido };
+                limpo = endDados(dados);
+            }
+        }
         const completo = solEnderecoTexto(limpo) || 'Localização marcada no mapa';
         const rota = `https://www.google.com/maps?q=${coords.lat},${coords.lng}`;
 
