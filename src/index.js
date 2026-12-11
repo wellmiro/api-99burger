@@ -1124,31 +1124,58 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
 });
 
  app.get("/pedidos", token.ValidateJWT, function (request, response) {
-    const id_est = request.id_estabelecimento; 
+    const id_est = request.id_estabelecimento;
     const { data } = request.query;
 
     let params = [id_est];
     let filtro_data = "";
 
     if (data) {
-        // Mudou de '=' para '>=' para pegar a partir da data informada (ontem e hoje)
         filtro_data = " AND DATE(p.dt_pedido) >= ? ";
         params.push(data);
     }
 
-    let ssql = "select p.id_pedido, p.status, date_format(p.dt_pedido, '%d/%m/%Y %H:%i:%s') as dt_pedido, ";
-    ssql += "p.vl_subtotal, p.vl_entrega, p.forma_pagamento, p.vl_total, ";
-    ssql += "p.numero_mesa, p.numero_pessoas, p.local_consumo, ";
-    ssql += "p.session_id, (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) as nome_motorista, ";
-    ssql += "count(i.id_item) as qtd_item, p.nome_cliente ";
-    ssql += "from pedido p ";
-    ssql += "left join pedido_item i on i.id_pedido = p.id_pedido ";
-    ssql += "where p.id_estabelecimento = ? and p.status <> 'W' " + filtro_data; 
-    ssql += "group by p.id_pedido, p.status, p.forma_pagamento, p.dt_pedido, ";
-    ssql += "p.vl_subtotal, p.vl_entrega, p.vl_total, p.nome_cliente, ";
-    ssql += "p.numero_mesa, p.numero_pessoas, p.local_consumo, ";
-    ssql += "p.session_id, p.id_motorista ";
-    ssql += "order by p.id_pedido desc ";
+    const ssql = `
+        SELECT 
+            p.id_pedido,
+            p.status,
+            DATE_FORMAT(p.dt_pedido, '%d/%m/%Y %H:%i:%s') AS dt_pedido,
+            p.vl_subtotal,
+            p.vl_entrega,
+            p.forma_pagamento,
+            p.mp_status,
+            p.vl_total,
+            CASE 
+                WHEN p.mp_status = 'approved' THEN p.vl_total
+                ELSE COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0)
+            END AS vl_pago,
+            CASE 
+                WHEN p.mp_status = 'approved' THEN 0
+                ELSE COALESCE(
+                    p.vl_falta,
+                    GREATEST(0, p.vl_total - COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0))
+                )
+            END AS vl_falta,
+            p.numero_mesa,
+            p.numero_pessoas,
+            p.local_consumo,
+            p.session_id,
+            (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
+            COUNT(i.id_item) AS qtd_item,
+            p.nome_cliente
+        FROM pedido p
+        LEFT JOIN pedido_item i ON i.id_pedido = p.id_pedido
+        WHERE p.id_estabelecimento = ?
+          AND p.status <> 'W'
+          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') <> 'approved')
+          ${filtro_data}
+        GROUP BY 
+            p.id_pedido, p.status, p.forma_pagamento, p.mp_status, p.dt_pedido,
+            p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
+            p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
+            p.session_id, p.id_motorista
+        ORDER BY p.id_pedido DESC
+    `;
 
     db.query(ssql, params, function (err, result) {
         if (err) {
@@ -1158,6 +1185,7 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
         return response.status(200).json(result);
     });
 });
+
 
 
   // 1. ADICIONADO: token.ValidateJWT para segurança
