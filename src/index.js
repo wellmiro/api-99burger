@@ -3107,6 +3107,208 @@ app.post('/pedidos/:id/itens', token.ValidateJWT, async (req, res) => {
 const pedidosPublicosRecentes = new Map();
 const TTL_IDEMPOTENCIA_MS = 10 * 60 * 1000;
 
+// ===================================================================================
+// OFERTA NA SACOLA (order bump)
+// A) falta até 20% para a meta (brinde ativo OU R$ 45): sugere item a preço normal
+// B) subtotal >= R$ 45: 1 item com 20% OFF, de um tipo diferente do que domina a sacola
+// ===================================================================================
+const OFERTA_META = 45;
+const OFERTA_TAG = 'DESCONTO_20';
+const OFERTA_OBS = 'OFERTA 20% OFF';
+const OFERTA_TABACO = /cigarr|tabac|palheiro|isqueiro|narguil|ess[eê]ncia/i;
+const OFERTA_COMIDA = /lanche|burg|h[aá]mb|\bx[ -]|por[cç][aãõ]|pastel|pizza|hot ?dog|cachorro|batata|espet|salgad|sandu/i;
+const OFERTA_BEBIDA = /bebida|drink|cerveja|chopp|refri|coca|guaran|fanta|sprite|suco|[aá]gua|energ[eé]tic|cop[aã]o|\bdose|whisk|vodka|\bgin\b|skol|brahma|heineken|amstel|lat[aã]o|long ?neck/i;
+
+// A categoria manda; o nome só decide quando a categoria não diz nada
+function ofertaTipo(prod) {
+    for (const texto of [prod.categoria || '', prod.nome || '']) {
+        if (OFERTA_COMIDA.test(texto)) return 'COMIDA';
+        if (OFERTA_BEBIDA.test(texto)) return 'BEBIDA';
+    }
+    return 'OUTRO';
+}
+
+const ofertaPreco20 = (preco) => Math.round(emCentavos(preco) * 0.8) / 100;
+
+// Produtos que podem ser adicionados com 1 toque (qtd NULL = sem controle de estoque)
+async function ofertaCatalogo(idEstab) {
+    const rows = await executeQuery(
+        `SELECT pr.id_produto, pr.nome, pr.preco, pr.qtd, c.descricao AS categoria,
+                (c.ativo IS NULL OR c.ativo <> 'N') AS categoria_ativa,
+                EXISTS (SELECT 1 FROM produto_opcao o WHERE o.id_produto = pr.id_produto
+                         AND o.ind_ativo = 'S' AND o.ind_obrigatorio = 'S') AS exige_opcao,
+                (SELECT COUNT(*) FROM pedido_item pi
+                   INNER JOIN pedido p ON p.id_pedido = pi.id_pedido
+                  WHERE pi.id_produto = pr.id_produto AND p.status = 'F' AND pi.vl_unitario > 0) AS vendas
+           FROM produto pr
+           INNER JOIN produto_categoria c ON c.id_categoria = pr.id_categoria
+          WHERE pr.id_estabelecimento = ?`, [idEstab]);
+
+    return rows.map(r => ({
+        ...r,
+        preco: Number(r.preco),
+        tipo: ofertaTipo(r),
+        disponivel: Number(r.preco) > 0
+            && (r.qtd === null || Number(r.qtd) > 0)
+            && Number(r.categoria_ativa) === 1
+            && !Number(r.exige_opcao)
+            && !OFERTA_TABACO.test(`${r.nome} ${r.categoria || ''}`)
+    }));
+}
+
+// Favoritos: primeiro pelos 8 últimos dígitos do telefone; sem histórico, pelo nome
+async function ofertaHistorico(idEstab, telefone, nome) {
+    const buscar = (filtro, valor) => executeQuery(
+        `SELECT pi.id_produto, COUNT(*) AS vezes
+           FROM pedido_item pi
+           INNER JOIN pedido p ON p.id_pedido = pi.id_pedido
+          WHERE p.id_estabelecimento = ? AND p.status = 'F' AND pi.vl_unitario > 0 AND ${filtro}
+          GROUP BY pi.id_produto`, [idEstab, valor]);
+
+    const digitos = String(telefone || '').replace(/\D/g, '');
+    let linhas = digitos.length >= 8 ? await buscar(SQL_FONE8, digitos.slice(-8)) : [];
+
+    const nomeLimpo = String(nome || '').trim().toLowerCase();
+    if (!linhas.length && nomeLimpo.length >= 3) {
+        linhas = await buscar('TRIM(LOWER(p.nome_cliente)) = ?', nomeLimpo);
+    }
+    return new Map(linhas.map(l => [Number(l.id_produto), Number(l.vezes)]));
+}
+
+// Tipo com maior valor na sacola (empate = nenhum domina)
+function ofertaTipoDominante(itens, catalogo) {
+    const soma = { COMIDA: 0, BEBIDA: 0 };
+    for (const i of itens) {
+        const prod = catalogo.find(c => c.id_produto === Number(i.id_produto));
+        if (prod && prod.tipo in soma) soma[prod.tipo] += prod.preco * (Number(i.qtd) || 1);
+    }
+    if (soma.COMIDA === soma.BEBIDA) return null;
+    return soma.COMIDA > soma.BEBIDA ? 'COMIDA' : 'BEBIDA';
+}
+
+app.post('/pedidos/oferta-sacola', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const { id_estabelecimento, telefone, nome_cliente, itens_carrinho, brinde_token } = req.body;
+        const idEstab = Number(id_estabelecimento);
+        const subtotal = emCentavos(req.body.subtotal) / 100;
+        if (!idEstab || !Array.isArray(itens_carrinho) || !itens_carrinho.length || !(subtotal > 0)) {
+            return res.json({ tipo_oferta: null });
+        }
+
+        // Brinde ativo deste cliente (se houver) define a meta do Cenário A
+        let brinde = null;
+        if (brinde_token && telefone) {
+            const { b } = await brindeConsultar(brinde_token, telefone);
+            if (b && b.id_estabelecimento === idEstab) brinde = b;
+        }
+
+        const quase = (meta) => subtotal < meta && emCentavos(subtotal) >= Math.round(emCentavos(meta) * 0.8);
+        const minimoBrinde = brinde ? Number(brinde.valor_minimo) : 0;
+        let meta = null;
+        let liberaBrinde = false;
+        if (brinde && quase(minimoBrinde)) {
+            meta = minimoBrinde;
+            liberaBrinde = true;
+        } else if (quase(OFERTA_META)) {
+            meta = OFERTA_META;
+        }
+
+        const jaTemOferta = itens_carrinho.some(i => i.oferta === OFERTA_TAG);
+        if (meta === null && (subtotal < OFERTA_META || jaTemOferta)) return res.json({ tipo_oferta: null });
+
+        const catalogo = await ofertaCatalogo(idEstab);
+        const historico = await ofertaHistorico(idEstab, telefone, nome_cliente);
+        const naSacola = new Set(itens_carrinho.map(i => Number(i.id_produto)));
+        const livres = catalogo.filter(p => p.disponivel && !naSacola.has(p.id_produto));
+        const vezes = (p) => historico.get(p.id_produto) || 0;
+        const doHistorico = (lista) => lista.filter(p => vezes(p) > 0);
+
+        let escolhido;
+        if (meta !== null) {
+            const falta = (emCentavos(meta) - emCentavos(subtotal)) / 100;
+            const servem = livres.filter(p => p.preco >= falta && p.preco <= 18);
+            escolhido = doHistorico(servem).sort((a, b) => vezes(b) - vezes(a) || a.preco - b.preco)[0]
+                || servem.sort((a, b) => b.vendas - a.vendas || a.preco - b.preco)[0];
+            if (!escolhido) return res.json({ tipo_oferta: null });
+            return res.json({
+                tipo_oferta: 'COMPLETAR_TICKET',
+                falta_valor: falta,
+                meta,
+                libera_brinde: liberaBrinde,
+                id_produto: escolhido.id_produto,
+                nome: escolhido.nome,
+                preco_original: escolhido.preco,
+                preco_final: escolhido.preco
+            });
+        }
+
+        const dominante = ofertaTipoDominante(itens_carrinho, catalogo);
+        const outroTipo = livres.filter(p => p.tipo !== dominante);
+
+        escolhido = doHistorico(outroTipo.filter(p => p.preco >= 10))
+            .sort((a, b) => vezes(b) - vezes(a) || b.preco - a.preco)[0];
+        if (!escolhido) {
+            escolhido = outroTipo
+                .filter(p => p.tipo !== 'OUTRO' && p.preco >= 12 && p.preco <= 28)
+                .sort((a, b) => b.vendas - a.vendas || b.preco - a.preco)[0];
+        }
+        if (!escolhido) return res.json({ tipo_oferta: null });
+
+        return res.json({
+            tipo_oferta: OFERTA_TAG,
+            id_produto: escolhido.id_produto,
+            nome: escolhido.nome,
+            preco_original: escolhido.preco,
+            preco_final: ofertaPreco20(escolhido.preco)
+        });
+    } catch (e) {
+        console.error('[Oferta] Falha ao montar a oferta:', e.message);
+        return res.json({ tipo_oferta: null }); // oferta nunca pode travar o checkout
+    }
+});
+
+// Conferência de preços usada pelo /pix/gerar e pelo /pedidos/publico. Devolve a mensagem de erro ou null.
+async function conferirPrecosItens(slug, itens) {
+    const msgPreco = 'Os preços do cardápio mudaram. Esvazie a sacola e adicione os itens novamente.';
+    const msgOferta = 'A oferta de 20% OFF não é mais válida. Remova o item promocional e tente de novo.';
+
+    const est = await executeQuery(
+        'SELECT id_estabelecimento FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? LIMIT 1', [normalizarSlug(slug)]);
+    if (!est.length) return 'Estabelecimento não encontrado.';
+
+    const ids = [...new Set(itens.map(i => Number(i.id_produto)))];
+    const precos = await executeQuery(
+        'SELECT id_produto, preco FROM produto WHERE id_estabelecimento = ? AND id_produto IN (?)',
+        [est[0].id_estabelecimento, ids]);
+    const mapa = new Map(precos.map(r => [Number(r.id_produto), Number(r.preco)]));
+
+    const promo = [];
+    let baseCents = 0; // subtotal SEM o item promocional
+    for (const i of itens) {
+        const id = Number(i.id_produto);
+        const unit = Number(i.vl_unitario);
+        const qtd = Number(i.qtd);
+        if (!mapa.has(id) || !(unit > 0) || !(qtd > 0) || !(Math.abs(unit * qtd - Number(i.vl_total)) <= 0.02)) return msgPreco;
+        if (i.oferta === OFERTA_TAG) {
+            promo.push(i);
+            continue;
+        }
+        if (unit < mapa.get(id) - 0.009) return msgPreco;
+        baseCents += emCentavos(i.vl_total);
+    }
+    if (!promo.length) return null;
+
+    if (promo.length > 1 || Number(promo[0].qtd) !== 1 || baseCents < emCentavos(OFERTA_META)) return msgOferta;
+    const prod = (await ofertaCatalogo(est[0].id_estabelecimento))
+        .find(p => p.id_produto === Number(promo[0].id_produto));
+    if (!prod || !prod.disponivel || prod.preco < 10) return msgOferta;
+    if (emCentavos(promo[0].vl_unitario) !== emCentavos(ofertaPreco20(prod.preco))) return msgOferta;
+
+    promo[0].observacao = OFERTA_OBS; // sai identificado na comanda
+    return null;
+}
+
 app.post('/pedidos/publico', async (req, res) => {
     const p = req.body;
 
@@ -3160,20 +3362,10 @@ app.post('/pedidos/publico', async (req, res) => {
 
 
 
-    // Preço conferido no banco: adicionais só somam, então o unitário nunca pode ser menor que o do produto
+    // Preço conferido no banco (inclui a regra do item com 20% OFF)
     try {
-        const ids = [...new Set(p.itens.map(i => Number(i.id_produto)))];
-        const precos = await executeQuery(
-            `SELECT pr.id_produto, pr.preco FROM produto pr
-               INNER JOIN estabelecimento e ON e.id_estabelecimento = pr.id_estabelecimento
-              WHERE LOWER(TRIM(e.slug)) = ? AND pr.id_produto IN (?)`, [p.slug, ids]);
-        const mapa = new Map(precos.map(r => [Number(r.id_produto), Number(r.preco)]));
-        const adulterado = p.itens.some(i => !mapa.has(Number(i.id_produto))
-            || Number(i.vl_unitario) < mapa.get(Number(i.id_produto)) - 0.009
-            || Math.abs(Number(i.vl_unitario) * Number(i.qtd) - Number(i.vl_total)) > 0.02);
-        if (adulterado) {
-            return res.status(400).json({ error: 'Os preços do cardápio mudaram. Esvazie a sacola e adicione os itens novamente.' });
-        }
+        const erroPreco = await conferirPrecosItens(p.slug, p.itens);
+        if (erroPreco) return res.status(400).json({ error: erroPreco });
     } catch (e) {
         console.error('[Pedido] Falha ao conferir preços:', e.message);
         return res.status(500).json({ error: 'Não foi possível conferir o pedido. Tente novamente.' });
@@ -4416,6 +4608,22 @@ const pixGerarHandler = async (req, res) => {
             }
         } else if (slug && req.body.local_consumo === undefined) {
             return res.status(400).json({ error: "Requisição de Pix inválida." });
+        }
+
+        // 🛑 Cardápio Digital (ainda sem pedido): confere itens e total ANTES de criar a cobrança
+        if (!id_pedido && req.body.local_consumo !== undefined) {
+            const { itens, vl_subtotal } = req.body;
+            if (!slug || !Array.isArray(itens) || !itens.length) {
+                return res.status(400).json({ error: "Atualize a página e tente gerar o Pix novamente." });
+            }
+            const erroPreco = await conferirPrecosItens(slug, itens);
+            if (erroPreco) return res.status(400).json({ error: erroPreco });
+
+            const soma = itens.reduce((acc, i) => acc + emCentavos(i.vl_total), 0);
+            if (Math.abs(soma - emCentavos(vl_subtotal)) > 1 ||
+                Math.abs(soma + emCentavos(vl_entrega) - emCentavos(transaction_amount)) > 1) {
+                return res.status(400).json({ error: "Os valores do pedido não conferem. Atualize a página e tente de novo." });
+            }
         }
 
         // 1. Busca a loja e o token do Mercado Pago.
