@@ -3481,6 +3481,18 @@ app.post('/pedidos/publico', async (req, res) => {
         await brindeAplicar(p.brinde_token, idPedido, id_estabelecimento, p.fone_cliente, p.vl_subtotal)
             .catch(e => console.error('[Brinde] Falha ao aplicar:', e.message));
 
+        // Endereço salvo do cliente: em segundo plano, nunca atrasa nem derruba o pedido
+        if (pedidoEhEntrega(p) && p.pino_confirmado === true) {
+            salvarEnderecoCliente({
+                idEstabelecimento: id_estabelecimento,
+                telefone: p.fone_cliente,
+                latitude: p.lat_entrega,
+                longitude: p.lng_entrega,
+                // front antigo em cache não manda endereco_dados: interpreta o texto
+                dados: p.endereco_dados || endInterpretarTexto(p.endereco_entrega)
+            }).catch(e => console.error('[Endereços] Falha ao salvar:', e.message));
+        }
+
         return idPedido;
     })();
 
@@ -8941,6 +8953,357 @@ app.get('/pedidos/publico/:id/rastrear', async (req, res) => {
     }
 });
 // ================== FIM RASTREAMENTO AO VIVO ==================
+
+// =====================================================================
+// ENDEREÇOS SALVOS DO CLIENTE (tabela cliente_endereco)
+// Usada pelo checkout do Cardápio Digital (e, na próxima etapa, WhatsApp/PDV).
+// =====================================================================
+const END_RAIO_METROS = 100;
+const END_LIMITE_LISTA = 5;
+const END_RUA_PADRAO = 'Área Rural / Estrada sem nome';
+
+// Só dígitos, sem o 55 do país
+function endTelefone(v) {
+    let d = soDigitos(v).replace(/^0+/, '');
+    if (d.length >= 12 && d.startsWith('55')) d = d.slice(2);
+    return d.slice(0, 20);
+}
+
+// Mesmo cliente: últimos 8 dígitos iguais (ignora o 9º) e, se os dois têm DDD, o mesmo DDD
+function endMesmoTelefone(a, b) {
+    if (a.length < 8 || b.length < 8 || a.slice(-8) !== b.slice(-8)) return false;
+    return a.length < 10 || b.length < 10 || a.slice(0, 2) === b.slice(0, 2);
+}
+
+function endLimpar(v, max) {
+    return String(v ?? '')
+        .replace(/[\u{10000}-\u{10FFFF}\u200D\uFE0F]/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, max);
+}
+
+function endDados(d = {}) {
+    return {
+        endereco_texto: endLimpar(d.endereco, 255),
+        numero: endLimpar(d.numero, 20),
+        bairro: endLimpar(d.bairro, 120),
+        cidade: endLimpar(d.cidade, 120),
+        uf: endLimpar(d.uf, 2).toUpperCase(),
+        referencia: endLimpar(d.referencia, 255)
+    };
+}
+
+// "Rua, 12, Complemento, Bairro, Cidade/UF | Ref: portão azul" -> campos separados
+function endInterpretarTexto(texto) {
+    const [principal, ...resto] = String(texto || '').split('|');
+    const referencia = resto.join('|').replace(/^\s*ref\s*:\s*/i, '');
+    const partes = principal.split(',').map(x => x.trim()).filter(Boolean);
+    const d = { endereco: '', numero: '', bairro: '', cidade: '', uf: '', referencia };
+
+    const cidadeUf = (partes[partes.length - 1] || '').match(/^(.+)\/\s*([A-Za-z]{2})$/);
+    if (cidadeUf) {
+        d.cidade = cidadeUf[1];
+        d.uf = cidadeUf[2];
+        partes.pop();
+    }
+
+    const iNum = partes.findIndex((x, i) => i > 0 && /^(\d{1,5}\s?[a-z]?|s\s*\/?\s*n)$/i.test(x));
+    if (iNum > 0) {
+        d.endereco = partes.slice(0, iNum).join(', ');
+        d.numero = partes[iNum];
+        if (partes.length > iNum + 1) d.bairro = partes[partes.length - 1];
+    } else {
+        d.endereco = partes.join(', ');
+    }
+    return d;
+}
+
+// Junta o que veio agora com o que já estava salvo: nunca troca informação por vazio,
+// rua real por "Área Rural" nem número real por "S/N"
+function endMesclar(antigo, novo) {
+    const r = {};
+    for (const campo of ['endereco_texto', 'numero', 'bairro', 'cidade', 'uf', 'referencia']) {
+        const a = antigo[campo] || '';
+        const n = novo[campo] || '';
+        const novoPior = !n
+            || (campo === 'endereco_texto' && n === END_RUA_PADRAO && a)
+            || (campo === 'numero' && /^s\s*\/?\s*n$/i.test(n) && /\d/.test(a));
+        r[campo] = novoPior ? a : n;
+    }
+    return r;
+}
+
+function endMaisProximo(lista, lat, lng) {
+    let achado = null;
+    let menor = END_RAIO_METROS;
+    for (const e of lista) {
+        const dist = haversineMetros(Number(e.latitude), Number(e.longitude), lat, lng);
+        if (dist <= menor) { menor = dist; achado = e; }
+    }
+    return achado;
+}
+
+async function endImportarHistorico() {
+    const existe = await executeQuery('SELECT id_endereco FROM cliente_endereco LIMIT 1');
+    if (existe.length) return;
+
+    const pedidos = await executeQuery(
+        `SELECT p.id_estabelecimento, p.fone_cliente, p.endereco_entrega, p.rota, p.session_id, p.dt_pedido,
+                e.latitude AS loja_lat, e.longitude AS loja_lng
+           FROM pedido p
+           LEFT JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+          WHERE p.status = 'F' AND p.fone_cliente <> '' AND p.rota LIKE '%q=%'
+          ORDER BY p.dt_pedido, p.id_pedido`
+    );
+
+    const grupos = new Map(); // loja + final do telefone -> endereços
+    for (const p of pedidos) {
+        const c = coordsDaRota(p.rota);
+        const telefone = endTelefone(p.fone_cliente);
+        if (!c || telefone.length < 8) continue;
+        // pino em cima da loja não é endereço de cliente
+        const loja = coordsValidas(p.loja_lat, p.loja_lng);
+        if (loja && haversineMetros(loja.lat, loja.lng, c.lat, c.lng) < 25) continue;
+
+        const chave = `${p.id_estabelecimento}:${telefone.slice(-8)}`;
+        if (!grupos.has(chave)) grupos.set(chave, []);
+        const lista = grupos.get(chave);
+
+        const dados = endDados(endInterpretarTexto(p.endereco_entrega));
+        const sessao = String(p.session_id || '');
+        const origem = sessao && !sessao.startsWith('wa-') ? 'CARDAPIO' : 'WHATSAPP';
+        const igual = endMaisProximo(lista.filter(e => endMesmoTelefone(e.telefone, telefone)), c.lat, c.lng);
+
+        if (igual) {
+            Object.assign(igual, endMesclar(igual, dados), {
+                latitude: c.lat, longitude: c.lng, telefone, origem,
+                vezes_usado: igual.vezes_usado + 1, ultimo_uso: p.dt_pedido
+            });
+        } else {
+            lista.push({
+                id_estabelecimento: p.id_estabelecimento, telefone, ...dados,
+                latitude: c.lat, longitude: c.lng, origem, vezes_usado: 1,
+                ultimo_uso: p.dt_pedido, criado_em: p.dt_pedido
+            });
+        }
+    }
+
+    const colunas = ['id_estabelecimento', 'telefone', 'endereco_texto', 'numero', 'bairro', 'cidade', 'uf',
+        'referencia', 'latitude', 'longitude', 'origem', 'vezes_usado', 'ultimo_uso', 'criado_em'];
+    const linhas = [...grupos.values()].flat().map(e => colunas.map(col => e[col]));
+    if (!linhas.length) return;
+
+    // Um único INSERT: ou importa tudo, ou nada (e tenta de novo na próxima subida)
+    await executeQuery(`INSERT INTO cliente_endereco (${colunas.join(', ')}) VALUES ?`, [linhas]);
+    console.log(`[Endereços] ${linhas.length} endereço(s) importado(s) do histórico.`);
+}
+
+const enderecosProntos = (async () => {
+    await executeQuery(`
+        CREATE TABLE IF NOT EXISTS cliente_endereco (
+            id_endereco INT AUTO_INCREMENT PRIMARY KEY,
+            id_estabelecimento INT NOT NULL,
+            telefone VARCHAR(20) NOT NULL,
+            endereco_texto VARCHAR(255) NOT NULL DEFAULT '',
+            numero VARCHAR(20) NOT NULL DEFAULT '',
+            bairro VARCHAR(120) NOT NULL DEFAULT '',
+            cidade VARCHAR(120) NOT NULL DEFAULT '',
+            uf VARCHAR(2) NOT NULL DEFAULT '',
+            referencia VARCHAR(255) NOT NULL DEFAULT '',
+            latitude DECIMAL(10,8) NOT NULL,
+            longitude DECIMAL(11,8) NOT NULL,
+            origem VARCHAR(10) NOT NULL DEFAULT 'CARDAPIO',
+            vezes_usado INT NOT NULL DEFAULT 1,
+            ultimo_uso DATETIME NOT NULL,
+            criado_em DATETIME NOT NULL,
+            KEY idx_cliente_endereco_fone (id_estabelecimento, telefone)
+        )`);
+    await endImportarHistorico();
+    return true;
+})().catch(e => {
+    console.error('[Endereços] Falha ao preparar a tabela:', e.message);
+    return false;
+});
+
+async function endListarDoCliente(idEstab, telefone) {
+    const linhas = await executeQuery(
+        `SELECT id_endereco, telefone, endereco_texto, numero, bairro, cidade, uf, referencia,
+                latitude, longitude, vezes_usado
+           FROM cliente_endereco
+          WHERE id_estabelecimento = ? AND RIGHT(telefone, 8) = ?
+          ORDER BY ultimo_uso DESC, id_endereco DESC
+          LIMIT 50`,
+        [idEstab, telefone.slice(-8)]
+    );
+    return linhas.filter(e => endMesmoTelefone(e.telefone, telefone));
+}
+
+// Fila por cliente: dois pedidos simultâneos não duplicam o mesmo endereço
+const endFilas = new Map();
+
+function salvarEnderecoCliente({ idEstabelecimento, telefone, latitude, longitude, dados, origem = 'CARDAPIO' }) {
+    const fone = endTelefone(telefone);
+    const c = coordsValidas(latitude, longitude);
+    if (!idEstabelecimento || fone.length < 8 || !c) return Promise.resolve();
+
+    const chave = `${idEstabelecimento}:${fone.slice(-8)}`;
+    const gravar = async () => {
+        if (!(await enderecosProntos)) return;
+        const novo = endDados(dados);
+        const igual = endMaisProximo(await endListarDoCliente(idEstabelecimento, fone), c.lat, c.lng);
+        const agora = new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+
+        if (igual) {
+            const m = endMesclar(igual, novo);
+            await executeQuery(
+                `UPDATE cliente_endereco
+                    SET telefone = ?, endereco_texto = ?, numero = ?, bairro = ?, cidade = ?, uf = ?, referencia = ?,
+                        latitude = ?, longitude = ?, vezes_usado = vezes_usado + 1, ultimo_uso = ?
+                  WHERE id_endereco = ?`,
+                [fone, m.endereco_texto, m.numero, m.bairro, m.cidade, m.uf, m.referencia,
+                    c.lat, c.lng, agora, igual.id_endereco]
+            );
+        } else {
+            await executeQuery('INSERT INTO cliente_endereco SET ?', {
+                id_estabelecimento: idEstabelecimento, telefone: fone, ...novo,
+                latitude: c.lat, longitude: c.lng, origem, vezes_usado: 1,
+                ultimo_uso: agora, criado_em: agora
+            });
+        }
+    };
+
+    const atual = (endFilas.get(chave) || Promise.resolve()).then(gravar, gravar);
+    endFilas.set(chave, atual);
+    const soltar = () => { if (endFilas.get(chave) === atual) endFilas.delete(chave); };
+    atual.then(soltar, soltar);
+    return atual;
+}
+
+// ---------- Proteção das rotas públicas ----------
+// Só o telefone NÃO basta para ver o endereço de alguém. Os dados completos saem apenas para:
+//   a) o aparelho que já teve pedido FINALIZADO com esse telefone (session_id), ou
+//   b) quem confirmar o número da casa (rota /liberar, com poucas tentativas).
+const endTentativas = new Map(); // chave -> [timestamps]
+
+function endExcedeu(chave, limite, janelaMs) {
+    const agora = Date.now();
+    if (endTentativas.size > 5000) {
+        for (const [k, v] of endTentativas) {
+            if (agora - v[v.length - 1] > 3600000) endTentativas.delete(k);
+        }
+    }
+    const lista = (endTentativas.get(chave) || []).filter(t => agora - t < janelaMs);
+    if (lista.length >= limite) return true;
+    lista.push(agora);
+    endTentativas.set(chave, lista);
+    return false;
+}
+
+function endIp(req) {
+    return String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim();
+}
+
+async function endIdEstabelecimento(slug) {
+    const r = await executeQuery(
+        'SELECT id_estabelecimento FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? LIMIT 1',
+        [normalizarSlug(slug)]
+    );
+    return r.length ? r[0].id_estabelecimento : null;
+}
+
+async function endAparelhoConfiavel(idEstab, telefone, sessionId) {
+    const sessao = String(sessionId || '').trim();
+    if (sessao.length < 16 || sessao.length > 80 || sessao.startsWith('wa-')) return false;
+    const r = await executeQuery(
+        `SELECT fone_cliente FROM pedido
+          WHERE id_estabelecimento = ? AND session_id = ? AND status = 'F'
+          ORDER BY id_pedido DESC LIMIT 20`,
+        [idEstab, sessao]
+    );
+    return r.some(p => endMesmoTelefone(endTelefone(p.fone_cliente), telefone));
+}
+
+function endCompleto(e) {
+    return {
+        id_endereco: e.id_endereco,
+        protegido: false,
+        endereco: e.endereco_texto,
+        numero: e.numero,
+        bairro: e.bairro,
+        cidade: e.cidade,
+        uf: e.uf,
+        referencia: e.referencia,
+        latitude: Number(e.latitude),
+        longitude: Number(e.longitude)
+    };
+}
+
+// Sem número, sem complemento, sem referência e sem coordenadas
+function endMascarado(e) {
+    const rua = String(e.endereco_texto || '').replace(/\d+/g, '').split(',')[0].trim();
+    return {
+        id_endereco: e.id_endereco,
+        protegido: true,
+        endereco: `${rua.slice(0, 8)}•••••`,
+        bairro: e.bairro
+    };
+}
+
+app.get('/cardapio_digital/:slug/enderecos-cliente', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const telefone = endTelefone(req.query.fone);
+        if (telefone.length < 10 || telefone.length > 11) {
+            return res.status(400).json({ error: 'Informe o telefone com DDD.' });
+        }
+        if (endExcedeu(`ip:${endIp(req)}`, 20, 10 * 60000) || endExcedeu(`fone:${telefone.slice(-8)}`, 30, 3600000)) {
+            return res.status(429).json({ error: 'Muitas consultas. Aguarde alguns minutos.' });
+        }
+
+        const idEstab = await endIdEstabelecimento(req.params.slug);
+        if (!idEstab || !(await enderecosProntos)) return res.json([]);
+
+        const lista = await endListarDoCliente(idEstab, telefone);
+        if (!lista.length) return res.json([]);
+
+        if (await endAparelhoConfiavel(idEstab, telefone, req.query.session_id)) {
+            return res.json(lista.slice(0, END_LIMITE_LISTA).map(endCompleto));
+        }
+        // aparelho desconhecido: só os que dá para confirmar pelo número da casa
+        return res.json(lista.filter(e => /\d/.test(e.numero)).slice(0, END_LIMITE_LISTA).map(endMascarado));
+    } catch (e) {
+        console.error('[Endereços] Erro ao listar:', e.message);
+        return res.status(500).json({ error: 'Não foi possível carregar os endereços.' });
+    }
+});
+
+app.post('/cardapio_digital/:slug/enderecos-cliente/liberar', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const telefone = endTelefone(req.body.fone);
+        const id = parseInt(req.body.id_endereco, 10);
+        const numero = soDigitos(req.body.numero).slice(0, 6);
+        if (telefone.length < 10 || telefone.length > 11 || !id || !numero) {
+            return res.status(400).json({ error: 'Informe o número da casa.' });
+        }
+        if (endExcedeu(`lib-ip:${endIp(req)}`, 10, 3600000) || endExcedeu(`lib-fone:${telefone.slice(-8)}`, 5, 3600000)) {
+            return res.status(429).json({ error: 'Muitas tentativas. Use "outro endereço" para informar o local.' });
+        }
+
+        const idEstab = await endIdEstabelecimento(req.params.slug);
+        const lista = idEstab ? await endListarDoCliente(idEstab, telefone) : [];
+        const e = lista.find(x => x.id_endereco === id);
+        if (!e || soDigitos(e.numero) !== numero) {
+            return res.status(403).json({ error: 'O número não confere com este endereço.' });
+        }
+        return res.json(endCompleto(e));
+    } catch (e) {
+        console.error('[Endereços] Erro ao liberar:', e.message);
+        return res.status(500).json({ error: 'Não foi possível confirmar agora.' });
+    }
+});
+// ================== FIM ENDEREÇOS SALVOS ==================
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
