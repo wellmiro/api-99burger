@@ -5121,6 +5121,10 @@ app.post("/pix/webhook", async function (req, res) {
             return res.sendStatus(200);
         }
 
+        // Pagamento de REPASSE DO MOTOBOY (cobrança criada em /motoboys/repasses-pendentes)? Trata aqui e encerra.
+        const rr = await tratarWebhookRepasseMotoboy(String(mpPaymentId));
+        if (rr.tratado) return res.sendStatus(200);
+
         const r = await confirmarPixEGerarNotificacao(String(mpPaymentId));
 
         if (!r.encontrado) {
@@ -5770,11 +5774,10 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 //   REPASSE_MOTOBOY_DATA_INICIO=YYYY-MM-DD  data de corte (padrão: 00:00 de ontem no fuso da loja)
 //   REPASSE_MOTOBOY_RETRY_MIN=60            espera (min) antes de tentar de novo um motoboy que falhou
 //   REPASSE_MOTOBOY_DESCONTO_PERCENTUAL=2   desconto (%) sobre o total das taxas de entrega (valor_bruto); 0 = sem desconto
-//   REPASSE_MOTOBOY_MODO=auto               'auto' (padrão) paga via Mercado Pago Payouts; 'manual' NÃO chama o Payouts: gera o
-//                                           Pix Copia e Cola (BR Code estático) no fechamento, loga no console e deixa o repasse
-//                                           como PENDENTE_PAGAMENTO (consulta: GET /motoboys/repasses-pendentes; baixa:
-//                                           POST /motoboys/repasses/:id/marcar-pago). No modo manual a loja não precisa de mp_access_token.
-//   REPASSE_MOTOBOY_CIDADE=PILAR DO SUL     cidade gravada no BR Code (campo 60, máx. 15 caracteres)
+//   REPASSE_MOTOBOY_MODO=cobranca           'cobranca' (padrão): cria uma cobrança Pix oficial do Mercado Pago por repasse; quando o webhook
+//                                           confirma (approved) o servidor grava mp_payment_id e envia o líquido ao motoboy. NÃO há baixa manual.
+//                                           'auto' (legado): paga direto pelo Payouts da conta da loja, sem cobrança. 'manual' virou 'cobranca'.
+//                                           Detalhes do fluxo: bloco "PAGAMENTO DO REPASSE 100% AUTOMÁTICO" mais abaixo.
 //   MP_CLIENT_ID / MP_CLIENT_SECRET         renovação do token OAuth da loja (usa estabelecimento.mp_refresh_token)
 //   MP_PAYOUT_NOTIFICATION_URL              notification_url enviada no Payout (opcional)
 //   MP_PAYOUT_PRIVATE_KEY                   chave privada PEM (RSA ou EC) para assinar o corpo do Payout (opcional).
@@ -5783,16 +5786,14 @@ app.get("/cardapio_digital/:slug/motoboy-ativo", async function (req, res) {
 // ===================================================================================
 const REPASSE_MOTOBOY_INTERVALO_MS = 5 * 60 * 1000;
 
-// Modo do repasse: 'auto' = Mercado Pago Payouts (padrão) | 'manual' = gera Pix Copia e Cola e fica PENDENTE_PAGAMENTO
-const REPASSE_MOTOBOY_MODO = String(process.env.REPASSE_MOTOBOY_MODO || 'auto').toLowerCase();
-// Se o Mercado Pago recusar a assinatura do Payout, cai para o modo manual até o próximo restart
-// (evita criar um repasse em ERRO a cada ciclo; o Pix Copia e Cola passa a ser gerado normalmente)
+// Modo do repasse: 'cobranca' (padrão) = cobrança Pix do Mercado Pago + webhook | 'auto' (legado) = Payouts direto da conta da loja.
+// 'manual' (baixa sem comprovante) foi removido e é tratado como 'cobranca'.
+const REPASSE_MOTOBOY_MODO = String(process.env.REPASSE_MOTOBOY_MODO || 'cobranca').toLowerCase();
+// Se o Mercado Pago recusar a assinatura do Payout no modo 'auto', cai para 'cobranca' até o próximo restart
 let repasseAssinaturaInvalida = false;
 function modoRepasse() {
-    return (REPASSE_MOTOBOY_MODO === 'manual' || repasseAssinaturaInvalida) ? 'manual' : 'auto';
+    return (REPASSE_MOTOBOY_MODO === 'auto' && !repasseAssinaturaInvalida) ? 'auto' : 'cobranca';
 }
-// Cidade usada no BR Code do modo manual
-const REPASSE_MOTOBOY_CIDADE = process.env.REPASSE_MOTOBOY_CIDADE || 'PILAR DO SUL';
 
 // Desconto padrão sobre o total das taxas de entrega (valor_bruto) de cada repasse.
 // Padrão 2%; pode ser alterado no Render pela variável REPASSE_MOTOBOY_DESCONTO_PERCENTUAL, sem mexer no código.
@@ -6026,112 +6027,6 @@ async function atribuirMotoboyUnicoAosPedidos(idEstabelecimento, dataCorte) {
     return r.affectedRows || 0;
 }
 
-// -----------------------------------------------------------------------------------
-// PIX COPIA E COLA (BR Code estático) - usado quando REPASSE_MOTOBOY_MODO=manual
-// Segue o Manual de Padrões para Iniciação do Pix (BCB): payload EMV com CRC16-CCITT (0x1021, init 0xFFFF).
-// -----------------------------------------------------------------------------------
-function crc16Pix(payload) {
-    let crc = 0xFFFF;
-    const bytes = Buffer.from(String(payload), 'utf8');
-    for (const b of bytes) {
-        crc ^= (b << 8);
-        for (let i = 0; i < 8; i++) {
-            crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
-            crc &= 0xFFFF;
-        }
-    }
-    return crc.toString(16).toUpperCase().padStart(4, '0');
-}
-
-function cpfValidoPix(d) {
-    if (!/^\d{11}$/.test(d) || /^(\d)\1{10}$/.test(d)) return false;
-    for (const t of [9, 10]) {
-        let soma = 0;
-        for (let i = 0; i < t; i++) soma += Number(d[i]) * (t + 1 - i);
-        const dv = ((soma * 10) % 11) % 10;
-        if (dv !== Number(d[t])) return false;
-    }
-    return true;
-}
-
-// Normaliza a chave Pix para o formato exigido no BR Code.
-// Suporta: CPF, CNPJ, e-mail, telefone (+55DDDNÚMERO) e chave aleatória (EVP/UUID). Lança Error se não reconhecer.
-function chavePixParaBRCode(chaveBruta) {
-    const raw = String(chaveBruta || '').trim();
-    if (!raw) throw new Error('Chave Pix vazia.');
-
-    // E-mail
-    if (raw.includes('@')) {
-        const email = raw.toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Chave Pix (e-mail) inválida.');
-        return email;
-    }
-    // Chave aleatória (EVP)
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(raw)) return raw.toLowerCase();
-
-    const digitos = raw.replace(/\D/g, '');
-
-    // Telefone com + explícito
-    if (raw.startsWith('+')) {
-        if (digitos.length < 12 || digitos.length > 13) throw new Error('Chave Pix (telefone) inválida.');
-        return `+${digitos}`;
-    }
-    // CNPJ
-    if (digitos.length === 14) return digitos;
-    // CPF formatado (000.000.000-00) é CPF; telefone formatado "(11) 99999-9999" é telefone
-    const pareceCpfFormatado = /^\d{3}\.?\d{3}\.?\d{3}-?\d{2}$/.test(raw);
-    const pareceTelFormatado = /[()\s]/.test(raw);
-    if (digitos.length === 11) {
-        if (pareceTelFormatado) return `+55${digitos}`;
-        if (cpfValidoPix(digitos)) return digitos;
-        if (!pareceCpfFormatado || digitos[2] === '9') return `+55${digitos}`;
-        throw new Error('Chave Pix (CPF) inválida.');
-    }
-    if (digitos.length === 10) return `+55${digitos}`;                       // telefone fixo com DDD
-    if ((digitos.length === 12 || digitos.length === 13) && digitos.startsWith('55')) return `+${digitos}`;
-    throw new Error('Chave Pix não reconhecida (use CPF, CNPJ, e-mail, telefone ou chave aleatória).');
-}
-
-// Texto aceito nos campos nome/cidade: maiúsculas, sem acento e sem caracteres especiais.
-function limparTextoPix(texto, max, padrao) {
-    const t = String(texto || '')
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase()
-        .replace(/[^A-Z0-9 ]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, max)
-        .trim();
-    return t || padrao;
-}
-
-function campoEMV(id, valor) {
-    const v = String(valor);
-    return `${id}${String(v.length).padStart(2, '0')}${v}`;
-}
-
-// Gera o Pix Copia e Cola (BR Code estático) com valor fixo.
-function gerarPixCopiaECola({ chave, valor, nome, cidade }) {
-    const chaveNorm = chavePixParaBRCode(chave);
-    const valorNum = Number(valor);
-    if (!Number.isFinite(valorNum) || valorNum <= 0) throw new Error('Valor inválido para o Pix.');
-
-    const conta = campoEMV('00', 'br.gov.bcb.pix') + campoEMV('01', chaveNorm);
-    const payload =
-        campoEMV('00', '01') +
-        campoEMV('01', '11') +
-        campoEMV('26', conta) +
-        campoEMV('52', '0000') +
-        campoEMV('53', '986') +
-        campoEMV('54', valorNum.toFixed(2)) +
-        campoEMV('58', 'BR') +
-        campoEMV('59', limparTextoPix(nome, 25, 'MOTOBOY')) +
-        campoEMV('60', limparTextoPix(cidade, 15, 'PILAR DO SUL')) +
-        campoEMV('62', campoEMV('05', '***')) +
-        '6304';
-    return payload + crc16Pix(payload);
-}
-
 // Paga UM motoboy de UMA loja. Retorna um resumo (nunca lança por falha de negócio).
 async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
     const { conn, liberar } = await obterConexaoTransacao();
@@ -6232,40 +6127,46 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'SEM_CHAVE_PIX' };
     }
 
-    // MODO MANUAL: não chama o Mercado Pago. Gera o Pix Copia e Cola e deixa o repasse aguardando baixa manual.
-    // Os pedidos continuam vinculados ao repasse (id_repasse_motoboy), então não são cobrados de novo.
-    if (modoRepasse() === 'manual') {
-        try {
-            let nomeMotoboy = 'MOTOBOY';
-            try {
-                const rowsNome = await executeQuery(
-                    `SELECT u.nome FROM motorista m
-                       INNER JOIN usuario u ON u.id_usuario = m.id_usuario
-                      WHERE m.id_motorista = ? LIMIT 1`,
-                    [idMotorista]
-                );
-                if (rowsNome.length && String(rowsNome[0].nome || '').trim()) nomeMotoboy = String(rowsNome[0].nome).trim();
-            } catch (eNome) {
-                console.warn(`[RepasseMotoboy] Não foi possível buscar o nome do motorista ${idMotorista} (usando 'MOTOBOY'): ${eNome.message}`);
+    // MODO COBRANÇA (padrão): em vez de baixa manual, gera uma cobrança Pix OFICIAL do Mercado Pago (valor_bruto = líquido do
+    // motoboy + comissão). O repasse fica PENDENTE_PAGAMENTO até o webhook confirmar o pagamento (ver bloco "PAGAMENTO DO
+    // REPASSE 100% AUTOMÁTICO"). Os pedidos continuam vinculados ao repasse (id_repasse_motoboy): não são cobrados de novo.
+    if (modoRepasse() === 'cobranca') {
+        // A chave precisa ser aceita pelo Payouts ANTES de cobrar o lojista (senão ele pagaria e o envio nunca sairia)
+        if (!classificarChavePix(chave)) {
+            const msg = 'Chave Pix do motoboy em formato não suportado pelo Mercado Pago (use CPF, CNPJ, e-mail ou telefone).';
+            try { await marcarRepasseFalha(idRepasse, 'ERRO', msg, true); } catch (e2) {
+                console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
             }
+            console.warn(`[RepasseMotoboy] Repasse ${idRepasse} (motorista ${idMotorista}): ${msg}`);
+            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg, pedidos_liberados: true };
+        }
 
-            const brcode = gerarPixCopiaECola({ chave, valor: valorLiquido, nome: nomeMotoboy, cidade: REPASSE_MOTOBOY_CIDADE });
-
+        try {
             await executeQuery(
                 `UPDATE motoboy_repasse SET status = 'PENDENTE_PAGAMENTO', erro_mensagem = NULL WHERE id_repasse = ?`,
                 [idRepasse]
             );
-            console.log(`[RepasseMotoboy] PENDENTE_PAGAMENTO: repasse ${idRepasse} motorista ${idMotorista} (${nomeMotoboy}) líquido R$ ${valorLiquido.toFixed(2)} (${qtdPedidos} pedido(s))\n   PIX COPIA E COLA: ${brcode}`);
-            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, pedidos: qtdPedidos, status: 'PENDENTE_PAGAMENTO', pix_copia_e_cola: brcode };
         } catch (e) {
-            // Falha local (ex.: chave Pix em formato inválido): nada foi pago, então devolve os pedidos para nova tentativa
-            const msg = `Não foi possível gerar o Pix Copia e Cola: ${e.message}`;
+            // nada foi cobrado: devolve os pedidos para nova tentativa
+            const msg = `Não foi possível deixar o repasse aguardando pagamento: ${e.message}`;
             try { await marcarRepasseFalha(idRepasse, 'ERRO', msg, true); } catch (e2) {
                 console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
             }
-            console.error(`[RepasseMotoboy] ERRO no repasse ${idRepasse} (modo manual): ${msg}`);
+            console.error(`[RepasseMotoboy] ERRO no repasse ${idRepasse}: ${msg}`);
             return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg, pedidos_liberados: true };
         }
+
+        // Se o Mercado Pago falhar aqui o repasse segue PENDENTE_PAGAMENTO: a cobrança é recriada quando a tela abrir
+        let qr = null;
+        let erroCobranca = null;
+        try {
+            const c = await garantirCobrancaPixRepasse(idRepasse);
+            qr = c.ok ? c.qr : null;
+        } catch (e) {
+            erroCobranca = e.message;
+        }
+        console.log(`[RepasseMotoboy] PENDENTE_PAGAMENTO: repasse ${idRepasse} motorista ${idMotorista} | Pix total R$ ${valorBruto.toFixed(2)} = líquido R$ ${valorLiquido.toFixed(2)} + comissão R$ ${valorDesconto.toFixed(2)} (${qtdPedidos} pedido(s))${erroCobranca ? ' | cobrança falhou: ' + erroCobranca : ''}`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, pedidos: qtdPedidos, status: 'PENDENTE_PAGAMENTO', pix_copia_e_cola: qr, ...(erroCobranca ? { erro_cobranca: erroCobranca } : {}) };
     }
 
     let tokenMP = estab.mp_access_token;
@@ -6301,8 +6202,8 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         const msg = e.definitivo ? e.message : mensagemErroMP(e);
         if (/invalid signature/i.test(msg)) {
             repasseAssinaturaInvalida = true;
-            console.error('[RepasseMotoboy] Mercado Pago recusou a assinatura do Payout. Modo MANUAL ativado até reiniciar o servidor. ' +
-                          'Configure MP_PAYOUT_PRIVATE_KEY ou defina REPASSE_MOTOBOY_MODO=manual.');
+            console.error('[RepasseMotoboy] Mercado Pago recusou a assinatura do Payout. Modo COBRANÇA ativado até reiniciar o servidor. ' +
+                          'Configure MP_PAYOUT_PRIVATE_KEY ou defina REPASSE_MOTOBOY_MODO=cobranca.');
         }
         // Sem resposta (timeout/queda de rede) ou 5xx: o Pix PODE ter saído. Não solta os pedidos
         // (evita pagar em dobro numa nova tentativa); fica ERRO para conferência manual.
@@ -6364,8 +6265,14 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
             const tokenLoja = String(loja.mp_access_token || '').trim();
             const permitePlataforma = lojasTokenPlataforma.has(String(loja.id_estabelecimento));
             let tokenParaPagar = tokenLoja;
-            if (modoRepasse() === 'manual') {
-                // Modo manual não usa o Mercado Pago: a loja não precisa de token (nada é enviado ao Payouts)
+            if (modoRepasse() === 'cobranca') {
+                // Modo cobrança: cobra e paga pela conta da PLATAFORMA (MP_ACCESS_TOKEN); a loja não precisa de token próprio
+                if (!tokenPlataforma) {
+                    rLoja.pulado = 'plataforma_sem_mp_access_token';
+                    console.warn(`${tag}: PULADA - MP_ACCESS_TOKEN da plataforma não configurado (necessário para cobrar o repasse).`);
+                    resultado.push(rLoja);
+                    continue;
+                }
             } else if (!tokenLoja) {
                 if (permitePlataforma && tokenPlataforma) tokenParaPagar = tokenPlataforma;
                 else {
@@ -6484,8 +6391,361 @@ app.post('/motoboys/processar-repasses', token.ValidateJWT, async (req, res) => 
     }
 });
 
-// Lista os repasses aguardando pagamento manual (modo manual) da loja do usuário logado,
-// já com o nome do motoboy e o Pix Copia e Cola calculado.
+// ===================================================================================
+// PAGAMENTO DO REPASSE 100% AUTOMÁTICO (cobrança Pix do Mercado Pago + webhook)
+//
+// Fluxo (REPASSE_MOTOBOY_MODO=cobranca, padrão). NÃO existe mais baixa manual.
+//   1) O fechamento cria o repasse (motoboy_repasse) e uma cobrança Pix OFICIAL no Mercado Pago, na conta da
+//      plataforma (MP_ACCESS_TOKEN), no valor_bruto = líquido do motoboy + comissão (valor_desconto, 2%).
+//      external_reference = repasse_motoboy_<id_repasse>. O QR Code / Copia e Cola da tela é o dessa cobrança.
+//   2) O lojista paga. O webhook do MP (POST /pix/webhook) avisa; o servidor NUNCA confia no corpo: consulta o
+//      pagamento na API do MP e só aceita se status = approved e external_reference + valor baterem com o repasse.
+//   3) Aprovado: grava mp_payment_id (comprovante oficial) e status PAGAMENTO_CONFIRMADO; em seguida envia o líquido
+//      ao motoboy (Payouts, conta da plataforma) e fecha o repasse como PAGO com mp_transfer_id. A comissão já ficou
+//      na conta da plataforma (veio junto com a cobrança), por isso NÃO vai mais para o ledger (repasse_lancamento).
+//   4) A tela consulta GET /motoboys/repasses/:id/status a cada 3 s. Se o webhook se perder, essa consulta (no máx.
+//      1x a cada 12 s por repasse) e uma rotina de 2 em 2 min conferem o pagamento direto no MP.
+//   Status: PENDENTE_PAGAMENTO -> PAGAMENTO_CONFIRMADO -> PAGO  (PAGAMENTO_CONFIRMADO = dinheiro recebido, envio ao
+//   motoboy em andamento/repetindo; os pedidos NUNCA são liberados nesse estado, para não cobrar duas vezes).
+//
+// Variáveis: MP_ACCESS_TOKEN (obrigatória), API_PUBLIC_URL (notification_url do webhook),
+//   REPASSE_MOTOBOY_PIX_EXPIRA_MIN=1440 (validade da cobrança, mín. 30), REPASSE_MOTOBOY_PAYER_EMAIL (e-mail do pagador),
+//   REPASSE_MOTOBOY_CONFERENCIA=false (desliga a rotina de conferência de 2 em 2 min).
+// ===================================================================================
+const REPASSE_MOTOBOY_PIX_EXPIRA_MIN = (() => {
+    const n = Number(process.env.REPASSE_MOTOBOY_PIX_EXPIRA_MIN);
+    return Number.isFinite(n) && n >= 30 ? Math.floor(n) : 1440;
+})();
+
+function tokenPlataformaRepasse() {
+    const t = String(process.env.MP_ACCESS_TOKEN || '').trim();
+    if (!t) throw Object.assign(new Error('MP_ACCESS_TOKEN da plataforma não está configurado no servidor.'), { definitivo: true });
+    return t;
+}
+
+// Colunas novas de motoboy_repasse (criadas sozinhas, uma única vez) + status aceitando PAGAMENTO_CONFIRMADO.
+let estruturaCobrancaRepasseOk = false;
+async function garantirEstruturaCobrancaRepasse() {
+    if (estruturaCobrancaRepasseOk) return;
+    const cols = await executeQuery('SHOW COLUMNS FROM `motoboy_repasse`');
+    const mapa = new Map(cols.map(c => [c.Field, c]));
+    const novas = [
+        ['mp_cobranca_id', 'VARCHAR(40) NULL DEFAULT NULL'],   // id da cobrança Pix criada (usado para achar o repasse no webhook)
+        ['mp_cobranca_seq', 'INT NOT NULL DEFAULT 0'],          // nº da geração da cobrança (idempotência + trava de criação)
+        ['mp_qr_code', 'TEXT NULL'],                            // Pix Copia e Cola da cobrança
+        ['mp_expira_ms', 'BIGINT NULL DEFAULT NULL'],           // validade da cobrança (epoch ms)
+        ['mp_payment_id', 'VARCHAR(40) NULL DEFAULT NULL'],     // COMPROVANTE: só é gravado quando o MP confirma "approved"
+        ['pix_confirmado_em', 'DATETIME NULL DEFAULT NULL'],
+        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL']    // trava do envio ao motoboy
+    ];
+    for (const [nome, def] of novas) {
+        if (!mapa.has(nome)) {
+            await executeQuery(`ALTER TABLE \`motoboy_repasse\` ADD COLUMN \`${nome}\` ${def}`);
+            console.log(`[RepasseMotoboy] Coluna motoboy_repasse.${nome} criada.`);
+        }
+    }
+
+    // status ENUM (ou VARCHAR curto) precisa aceitar PAGAMENTO_CONFIRMADO
+    const st = mapa.get('status');
+    if (st) {
+        const tipo = String(st.Type || '');
+        const varchar = tipo.match(/^varchar\((\d+)\)/i);
+        const precisa = (/^enum\(/i.test(tipo) && !/PAGAMENTO_CONFIRMADO/i.test(tipo)) || (varchar && Number(varchar[1]) < 24);
+        if (precisa) {
+            const nulo = String(st.Null).toUpperCase() === 'YES' ? 'NULL' : 'NOT NULL';
+            const padrao = st.Default != null ? ` DEFAULT '${String(st.Default).replace(/'/g, "''")}'` : '';
+            await executeQuery(`ALTER TABLE \`motoboy_repasse\` MODIFY COLUMN \`status\` VARCHAR(30) ${nulo}${padrao}`);
+            console.log('[RepasseMotoboy] motoboy_repasse.status agora é VARCHAR(30).');
+        }
+    }
+
+    try {
+        const idx = await executeQuery('SHOW INDEX FROM `motoboy_repasse`');
+        const tem = (n) => idx.some(i => i.Key_name === n);
+        if (!tem('idx_repasse_mp_cobranca')) await executeQuery('ALTER TABLE `motoboy_repasse` ADD INDEX `idx_repasse_mp_cobranca` (`mp_cobranca_id`)');
+        // um mesmo pagamento do MP nunca pode quitar dois repasses
+        if (!tem('uq_repasse_mp_payment')) await executeQuery('ALTER TABLE `motoboy_repasse` ADD UNIQUE KEY `uq_repasse_mp_payment` (`mp_payment_id`)');
+    } catch (e) {
+        console.warn('[RepasseMotoboy] Não foi possível criar os índices de mp_cobranca_id/mp_payment_id:', e.message);
+    }
+
+    cacheColunas.delete('motoboy_repasse');
+    estruturaCobrancaRepasseOk = true;
+}
+
+async function consultarPagamentoRepasseMP(mpPaymentId) {
+    const r = await axios.get(
+        `https://api.mercadopago.com/v1/payments/${encodeURIComponent(mpPaymentId)}`,
+        { headers: { Authorization: `Bearer ${tokenPlataformaRepasse()}` }, timeout: 20000 }
+    );
+    return r.data || {};
+}
+
+// Cria a cobrança Pix do repasse (valor_bruto = líquido do motoboy + comissão). seq = geração (chave de idempotência).
+async function criarCobrancaPixRepasse(rep, seq) {
+    const valor = deCentavos(emCentavos(rep.valor_bruto));
+    if (!(valor > 0)) throw Object.assign(new Error('Valor do repasse inválido para gerar a cobrança.'), { definitivo: true });
+
+    const emailPagador = emailValido(process.env.REPASSE_MOTOBOY_PAYER_EMAIL) ? String(process.env.REPASSE_MOTOBOY_PAYER_EMAIL).trim() : 'repasse@99burger.com';
+    const body = {
+        transaction_amount: valor,
+        description: `Repasse motoboy #${rep.id_repasse}`,
+        payment_method_id: 'pix',
+        external_reference: `repasse_motoboy_${rep.id_repasse}`,
+        payer: { email: emailPagador, first_name: 'Repasse', last_name: 'Motoboy' },
+        date_of_expiration: dataExpiracaoPix(REPASSE_MOTOBOY_PIX_EXPIRA_MIN)
+    };
+    if (process.env.API_PUBLIC_URL) {
+        body.notification_url = `${process.env.API_PUBLIC_URL.replace(/\/$/, '')}/pix/webhook`;
+    } else {
+        console.warn('[RepasseMotoboy] API_PUBLIC_URL não definida: a cobrança sai sem webhook (a confirmação depende da conferência periódica).');
+    }
+    const expiraMs = Date.now() + REPASSE_MOTOBOY_PIX_EXPIRA_MIN * 60 * 1000;
+
+    const r = await axios.post('https://api.mercadopago.com/v1/payments', body, {
+        timeout: 20000,
+        headers: {
+            'Authorization': `Bearer ${tokenPlataformaRepasse()}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': `repasse_cobranca_${rep.id_repasse}_${seq}`
+        }
+    });
+    const td = r.data && r.data.point_of_interaction && r.data.point_of_interaction.transaction_data;
+    if (!r.data || !r.data.id || !td || !td.qr_code) throw new Error('O Mercado Pago não devolveu o QR Code do Pix.');
+    return { id: String(r.data.id), qr: td.qr_code, expiraMs };
+}
+
+// Garante UMA cobrança vigente para o repasse PENDENTE_PAGAMENTO (cria, ou recria se venceu).
+// Retorna { ok, qr, expira_ms } | { ok: false, motivo }. Lança erro se o Mercado Pago falhar.
+async function garantirCobrancaPixRepasse(idRepasse) {
+    await garantirEstruturaCobrancaRepasse();
+    const rows = await executeQuery(
+        `SELECT id_repasse, status, valor_bruto, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
+           FROM motoboy_repasse WHERE id_repasse = ?`,
+        [idRepasse]
+    );
+    if (!rows.length) return { ok: false, motivo: 'repasse_nao_encontrado' };
+    const rep = rows[0];
+    if (String(rep.status).toUpperCase() !== 'PENDENTE_PAGAMENTO') return { ok: false, motivo: 'nao_pendente' };
+
+    if (rep.mp_cobranca_id && rep.mp_qr_code && Number(rep.mp_expira_ms) > Date.now()) {
+        return { ok: true, qr: rep.mp_qr_code, expira_ms: Number(rep.mp_expira_ms) };
+    }
+
+    // Cobrança antiga vencida: antes de trocar, confere se não foi paga e tenta cancelá-la
+    if (rep.mp_cobranca_id) {
+        try {
+            const conf = await conferirCobrancaRepasse(idRepasse);
+            if (conf.confirmado) return { ok: false, motivo: 'ja_paga' };
+        } catch (e) {
+            // sem como conferir: NÃO cria outra cobrança (o lojista poderia pagar duas vezes)
+            throw new Error(`Não foi possível conferir a cobrança anterior no Mercado Pago: ${e.message}`);
+        }
+        try {
+            await axios.put(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(rep.mp_cobranca_id)}`,
+                { status: 'cancelled' },
+                { headers: { Authorization: `Bearer ${tokenPlataformaRepasse()}` }, timeout: 15000 });
+        } catch (_) { /* já vencida/cancelada: tudo bem */ }
+    }
+
+    // Trava de criação: só um processo avança a geração
+    const seqAtual = Number(rep.mp_cobranca_seq || 0);
+    const claim = await executeQuery(
+        `UPDATE motoboy_repasse SET mp_cobranca_seq = ?
+          WHERE id_repasse = ? AND status = 'PENDENTE_PAGAMENTO' AND mp_cobranca_seq = ?`,
+        [seqAtual + 1, idRepasse, seqAtual]
+    );
+    if (!claim.affectedRows) {
+        const outra = await executeQuery('SELECT mp_qr_code, mp_expira_ms FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]);
+        const o = outra[0];
+        if (o && o.mp_qr_code && Number(o.mp_expira_ms) > Date.now()) return { ok: true, qr: o.mp_qr_code, expira_ms: Number(o.mp_expira_ms) };
+        return { ok: false, motivo: 'criando' };
+    }
+
+    let cob;
+    try {
+        cob = await criarCobrancaPixRepasse(rep, seqAtual + 1);
+    } catch (e) {
+        const msg = e.definitivo ? e.message : mensagemErroMP(e);
+        await executeQuery('UPDATE motoboy_repasse SET erro_mensagem = ? WHERE id_repasse = ?', [`Falha ao gerar a cobrança Pix: ${msg}`.slice(0, 500), idRepasse]);
+        console.error(`[RepasseMotoboy] Falha ao gerar a cobrança Pix do repasse ${idRepasse}: ${msg}`);
+        throw new Error(msg);
+    }
+
+    await executeQuery(
+        `UPDATE motoboy_repasse SET mp_cobranca_id = ?, mp_qr_code = ?, mp_expira_ms = ?, erro_mensagem = NULL
+          WHERE id_repasse = ? AND status = 'PENDENTE_PAGAMENTO'`,
+        [cob.id, cob.qr, cob.expiraMs, idRepasse]
+    );
+    console.log(`[RepasseMotoboy] Cobrança Pix ${cob.id} gerada para o repasse ${idRepasse} (valor_bruto ${Number(rep.valor_bruto).toFixed(2)}).`);
+    return { ok: true, qr: cob.qr, expira_ms: cob.expiraMs };
+}
+
+// Aplica um pagamento já CONSULTADO NO MERCADO PAGO ao repasse. Só confirma com status approved + dados conferindo.
+async function aplicarPagamentoAoRepasse(rep, pag) {
+    const statusMP = String(pag.status || '').toLowerCase();
+    if (statusMP !== 'approved') return { confirmado: false, statusMP };
+
+    if (String(pag.external_reference || '') !== `repasse_motoboy_${rep.id_repasse}`) {
+        console.error(`[RepasseMotoboy] Pagamento ${pag.id} aprovado, mas external_reference "${pag.external_reference}" não é do repasse ${rep.id_repasse}. IGNORADO.`);
+        return { confirmado: false, statusMP, divergente: true };
+    }
+    if (pag.payment_method_id && String(pag.payment_method_id).toLowerCase() !== 'pix') {
+        console.error(`[RepasseMotoboy] Pagamento ${pag.id} do repasse ${rep.id_repasse} não é Pix (${pag.payment_method_id}). IGNORADO.`);
+        return { confirmado: false, statusMP, divergente: true };
+    }
+    if (Math.abs(Number(pag.transaction_amount || 0) - Number(rep.valor_bruto)) > 0.01) {
+        console.error(`[RepasseMotoboy] Pagamento ${pag.id}: valor ${pag.transaction_amount} diferente do repasse ${rep.id_repasse} (${rep.valor_bruto}). IGNORADO - conferir no Mercado Pago.`);
+        return { confirmado: false, statusMP, divergente: true };
+    }
+
+    const r = await executeQuery(
+        `UPDATE motoboy_repasse
+            SET status = 'PAGAMENTO_CONFIRMADO', mp_payment_id = ?, pix_confirmado_em = NOW(), erro_mensagem = NULL
+          WHERE id_repasse = ? AND status = 'PENDENTE_PAGAMENTO'`,
+        [String(pag.id), rep.id_repasse]
+    );
+    if (r.affectedRows) {
+        console.log(`[RepasseMotoboy] Pagamento CONFIRMADO: repasse ${rep.id_repasse} | mp_payment_id ${pag.id} | R$ ${Number(pag.transaction_amount).toFixed(2)}`);
+    }
+    // envia ao motoboy sem segurar a resposta do webhook (a trava no banco impede envio duplicado)
+    executarPayoutRepasse(rep.id_repasse).catch(e => console.error(`[RepasseMotoboy] Erro no envio do repasse ${rep.id_repasse}:`, e.message));
+    return { confirmado: true, statusMP };
+}
+
+// Confere no Mercado Pago a cobrança de um repasse e, se aprovada, confirma.
+async function conferirCobrancaRepasse(idRepasse) {
+    const rows = await executeQuery(
+        'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
+    );
+    if (!rows.length) return { encontrado: false, confirmado: false };
+    const rep = rows[0];
+    const st = String(rep.status).toUpperCase();
+    if (st !== 'PENDENTE_PAGAMENTO' || !rep.mp_cobranca_id) {
+        return { encontrado: true, confirmado: st === 'PAGAMENTO_CONFIRMADO' || st === 'PAGO', status: st };
+    }
+    const pag = await consultarPagamentoRepasseMP(rep.mp_cobranca_id);
+    const r = await aplicarPagamentoAoRepasse(rep, pag);
+    return { encontrado: true, ...r };
+}
+
+// Chamado pelo POST /pix/webhook. { tratado: true } = o pagamento era de um repasse (não segue para o fluxo de pedidos).
+async function tratarWebhookRepasseMotoboy(mpPaymentId) {
+    let rows;
+    try {
+        await garantirEstruturaCobrancaRepasse();
+        rows = await executeQuery(
+            'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
+            [mpPaymentId, mpPaymentId]
+        );
+    } catch (e) {
+        // nunca derruba o webhook dos pedidos por causa do módulo de repasse
+        console.error('[RepasseMotoboy] Webhook: não foi possível procurar o repasse:', e.message);
+        return { tratado: false };
+    }
+    if (!rows.length) return { tratado: false };
+
+    const pag = await consultarPagamentoRepasseMP(mpPaymentId); // erro => 500 => o MP reenvia
+    await aplicarPagamentoAoRepasse(rows[0], pag);
+    return { tratado: true };
+}
+
+// Envia o líquido ao motoboy (Payouts, conta da plataforma) para um repasse PAGAMENTO_CONFIRMADO.
+// A trava payout_iniciado_em impede dois envios ao mesmo tempo; o X-Idempotency-Key do MP impede pagar em dobro.
+async function executarPayoutRepasse(idRepasse) {
+    await garantirEstruturaCobrancaRepasse();
+    const claim = await executeQuery(
+        `UPDATE motoboy_repasse SET payout_iniciado_em = NOW()
+          WHERE id_repasse = ? AND status = 'PAGAMENTO_CONFIRMADO'
+            AND (payout_iniciado_em IS NULL OR payout_iniciado_em < DATE_SUB(NOW(), INTERVAL 2 MINUTE))`,
+        [idRepasse]
+    );
+    if (!claim.affectedRows) return { executado: false };
+
+    try {
+        const rows = await executeQuery(
+            `SELECT r.*, m.chave_pix AS chave_motorista
+               FROM motoboy_repasse r
+               LEFT JOIN motorista m ON m.id_motorista = r.id_motorista
+              WHERE r.id_repasse = ?`,
+            [idRepasse]
+        );
+        if (!rows.length) return { executado: false };
+        const rep = rows[0];
+
+        const chave = String(rep.chave_motorista || rep.chave_pix || '').trim();
+        if (!chave) {
+            throw Object.assign(new Error('Pagamento recebido, mas o motoboy está sem chave Pix cadastrada. Cadastre a chave para o envio sair sozinho.'), { definitivo: true });
+        }
+        const valor = deCentavos(emCentavos(rep.valor_liquido));
+        const resp = await enviarPixMotoboyMP(tokenPlataformaRepasse(), { idRepasse, valor, chave });
+
+        const dados = resp.data || {};
+        const statusMP = String((dados.transaction && dados.transaction.status) || dados.status || '').toLowerCase();
+        if (['failed', 'rejected', 'cancelled', 'canceled', 'refused', 'denied'].includes(statusMP)) {
+            throw Object.assign(new Error(`Transferência recusada pelo Mercado Pago (status ${statusMP}): ${JSON.stringify(dados).slice(0, 300)}`), { definitivo: true });
+        }
+
+        await marcarRepassePago(idRepasse, dados.id || (dados.transaction && dados.transaction.id));
+        console.log(`[RepasseMotoboy] PAGO: repasse ${idRepasse} -> motorista ${rep.id_motorista} líquido R$ ${valor.toFixed(2)} (comprovante MP ${rep.mp_payment_id})`);
+        return { executado: true, pago: true };
+    } catch (e) {
+        const msg = e.definitivo ? e.message : mensagemErroMP(e);
+        if (/invalid signature/i.test(msg)) {
+            console.error('[RepasseMotoboy] Mercado Pago recusou a assinatura do Payout. Configure MP_PAYOUT_PRIVATE_KEY. O dinheiro já foi recebido; o envio será repetido.');
+        }
+        try {
+            await executeQuery(
+                `UPDATE motoboy_repasse SET erro_mensagem = ? WHERE id_repasse = ? AND status = 'PAGAMENTO_CONFIRMADO'`,
+                [msg.slice(0, 500), idRepasse]
+            );
+        } catch (e2) {
+            console.error(`[RepasseMotoboy] Falha ao gravar erro do envio do repasse ${idRepasse}:`, e2.message);
+        }
+        console.error(`[RepasseMotoboy] Envio ao motoboy FALHOU (repasse ${idRepasse}; pagamento já recebido, será repetido): ${msg}`);
+        return { executado: true, pago: false, erro: msg };
+    }
+}
+
+// Rotina de 2 em 2 min: confere cobranças pendentes (webhook perdido) e repete envios que falharam.
+let conferenciaRepassesEmExecucao = false;
+async function conferirRepassesMotoboyPendentes() {
+    if (conferenciaRepassesEmExecucao) return;
+    conferenciaRepassesEmExecucao = true;
+    try {
+        await garantirEstruturaCobrancaRepasse();
+        const aguardando = await executeQuery(
+            `SELECT id_repasse FROM motoboy_repasse
+              WHERE status = 'PENDENTE_PAGAMENTO' AND mp_cobranca_id IS NOT NULL
+              ORDER BY id_repasse DESC LIMIT 50`
+        );
+        for (const r of aguardando) {
+            try { await conferirCobrancaRepasse(r.id_repasse); }
+            catch (e) { console.error(`[RepasseMotoboy] Conferência do repasse ${r.id_repasse}:`, e.response ? mensagemErroMP(e) : e.message); }
+        }
+        const enviar = await executeQuery(
+            `SELECT id_repasse FROM motoboy_repasse
+              WHERE status = 'PAGAMENTO_CONFIRMADO'
+                AND (payout_iniciado_em IS NULL OR payout_iniciado_em < DATE_SUB(NOW(), INTERVAL 10 MINUTE))
+              ORDER BY id_repasse LIMIT 50`
+        );
+        for (const r of enviar) {
+            try { await executarPayoutRepasse(r.id_repasse); }
+            catch (e) { console.error(`[RepasseMotoboy] Reenvio do repasse ${r.id_repasse}:`, e.message); }
+        }
+    } catch (e) {
+        console.error('[RepasseMotoboy] Erro na conferência periódica:', e.message);
+    } finally {
+        conferenciaRepassesEmExecucao = false;
+    }
+}
+if (String(process.env.REPASSE_MOTOBOY_CONFERENCIA || 'true').toLowerCase() !== 'false') {
+    setInterval(conferirRepassesMotoboyPendentes, 2 * 60 * 1000);
+    setTimeout(conferirRepassesMotoboyPendentes, 30 * 1000);
+}
+
+// Lista os repasses aguardando pagamento da loja do usuário logado, cada um com a cobrança Pix OFICIAL do Mercado Pago
+// (pix_copia_e_cola = QR Code da cobrança; valor_bruto = total a pagar no Pix = líquido do motoboy + comissão).
 app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
     try {
         const id_estabelecimento = req.id_estabelecimento;
@@ -6493,7 +6753,7 @@ app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
             return res.status(400).json({ error: 'Estabelecimento não identificado no token.' });
         }
         const rows = await executeQuery(
-            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista, m.chave_pix AS chave_pix_motorista
+            `SELECT r.*, COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome_motorista
                FROM motoboy_repasse r
                INNER JOIN motorista m ON m.id_motorista = r.id_motorista
                LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
@@ -6501,17 +6761,21 @@ app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
               ORDER BY r.id_repasse DESC`,
             [id_estabelecimento]
         );
-        const repasses = rows.map(r => {
-            const chavePix = String(r.chave_pix || r.chave_pix_motorista || '').trim();
+
+        const repasses = [];
+        for (const r of rows) {
             let pix = null;
+            let erro_cobranca = null;
             try {
-                pix = gerarPixCopiaECola({ chave: chavePix, valor: r.valor_liquido, nome: r.nome_motorista, cidade: REPASSE_MOTOBOY_CIDADE });
+                const c = await garantirCobrancaPixRepasse(r.id_repasse);
+                if (!c.ok && c.motivo === 'ja_paga') continue; // acabou de ser paga: sai da lista
+                pix = c.ok ? c.qr : null;
             } catch (e) {
-                console.warn(`[RepasseMotoboy] Repasse ${r.id_repasse}: não foi possível gerar o Pix Copia e Cola (${e.message})`);
+                erro_cobranca = e.message;
             }
-            const { chave_pix_motorista, ...resto } = r;
-            return { ...resto, pix_copia_e_cola: pix };
-        });
+            const { mp_qr_code, mp_cobranca_seq, mp_expira_ms, payout_iniciado_em, ...resto } = r;
+            repasses.push({ ...resto, pix_copia_e_cola: pix, ...(erro_cobranca ? { erro_cobranca } : {}) });
+        }
         return res.status(200).json(repasses);
     } catch (e) {
         console.error('[RepasseMotoboy] Erro ao listar repasses pendentes:', e);
@@ -6519,86 +6783,11 @@ app.get('/motoboys/repasses-pendentes', token.ValidateJWT, async (req, res) => {
     }
 });
 
-// ---------------------------------------------------------------------------------------------
-// DESCONTO DO REPASSE (2%) -> LEDGER (repasse_lancamento)
-// No modo manual a loja paga o líquido ao motoboy direto no Pix, então o Mercado Pago não faz split e o
-// desconto (valor_desconto) ficaria retido no caixa da loja. Ao baixar o repasse como PAGO, o desconto vira
-// um lançamento ABERTO (sem pedido, id_pedido NULL) e o próximo Pix online (/pix/gerar) o embute no
-// application_fee via reservarCompensacao(), que lê TODO lançamento ABERTO da loja (não exige id_pedido).
-// Idempotente: um único lançamento por repasse (coluna id_repasse_motoboy + NOT EXISTS + UNIQUE).
-// ---------------------------------------------------------------------------------------------
-let estruturaLancamentoDescontoOk = false;
-async function garantirEstruturaLancamentoDesconto() {
-    if (estruturaLancamentoDescontoOk) return;
-    const cols = await executeQuery('SHOW COLUMNS FROM `repasse_lancamento`');
-    const mapa = new Map(cols.map(c => [c.Field, c]));
-
-    // 1) vínculo com o repasse do motoboy (trava contra duplicidade)
-    if (!mapa.has('id_repasse_motoboy')) {
-        await executeQuery('ALTER TABLE `repasse_lancamento` ADD COLUMN `id_repasse_motoboy` INT NULL DEFAULT NULL');
-        console.log('[Ledger] Coluna repasse_lancamento.id_repasse_motoboy criada.');
-    }
-    // UNIQUE aceita vários NULL (lançamentos normais de pedido) e barra dois lançamentos do mesmo repasse
-    try {
-        const idx = await executeQuery(`SHOW INDEX FROM \`repasse_lancamento\` WHERE Key_name = 'uq_lancamento_repasse_motoboy'`);
-        if (!idx.length) {
-            await executeQuery('ALTER TABLE `repasse_lancamento` ADD UNIQUE KEY `uq_lancamento_repasse_motoboy` (`id_repasse_motoboy`)');
-        }
-    } catch (e) {
-        console.warn('[Ledger] Não foi possível criar o UNIQUE de id_repasse_motoboy (segue só com NOT EXISTS):', e.message);
-    }
-
-    // 2) lançamento do desconto não tem pedido: id_pedido precisa aceitar NULL
-    const colPedido = mapa.get('id_pedido');
-    if (colPedido && String(colPedido.Null).toUpperCase() === 'NO') {
-        try {
-            await executeQuery(`ALTER TABLE \`repasse_lancamento\` MODIFY COLUMN \`id_pedido\` ${colPedido.Type} NULL DEFAULT NULL`);
-            console.log('[Ledger] repasse_lancamento.id_pedido agora aceita NULL.');
-        } catch (e) {
-            throw new Error(`repasse_lancamento.id_pedido não aceita NULL e o ALTER falhou: ${e.message}`);
-        }
-    }
-    estruturaLancamentoDescontoOk = true;
-}
-
-// Cria (uma única vez) o lançamento ABERTO do desconto de um repasse PAGO. Nunca lança erro.
-async function registrarDescontoRepasseNoLedger(idRepasse, idEstabelecimento) {
-    try {
-        const rows = await executeQuery(
-            `SELECT id_repasse, id_estabelecimento, id_motorista, valor_desconto, status
-               FROM motoboy_repasse
-              WHERE id_repasse = ? AND id_estabelecimento = ?`,
-            [idRepasse, idEstabelecimento]
-        );
-        if (!rows.length) return { registrado: false, motivo: 'repasse_nao_encontrado' };
-        const rep = rows[0];
-        if (String(rep.status || '').toUpperCase() !== 'PAGO') return { registrado: false, motivo: 'repasse_nao_pago' };
-
-        const desconto = deCentavos(emCentavos(rep.valor_desconto));
-        if (!(desconto > 0)) return { registrado: false, motivo: 'sem_desconto' };
-
-        await garantirEstruturaLancamentoDesconto();
-
-        const r = await executeQuery(
-            `INSERT IGNORE INTO repasse_lancamento
-                (id_estabelecimento, id_pedido, id_motorista, forma_pagamento, id_repasse_motoboy,
-                 vl_taxa_motoboy, vl_comissao, vl_motoboy_aberto, vl_comissao_aberto, status)
-             SELECT ?, NULL, ?, 'DESCONTO_MOTOBOY', ?, 0, ?, 0, ?, 'ABERTO' FROM DUAL
-              WHERE NOT EXISTS (SELECT 1 FROM repasse_lancamento WHERE id_repasse_motoboy = ?)`,
-            [rep.id_estabelecimento, rep.id_motorista || null, rep.id_repasse, desconto, desconto, rep.id_repasse]
-        );
-        const novo = r.affectedRows === 1;
-        console.log(`[Ledger] Repasse ${idRepasse}: desconto ${desconto.toFixed(2)} ${novo ? 'lançado como ABERTO' : 'já estava lançado'}`);
-        return { registrado: novo, valor: desconto };
-    } catch (e) {
-        console.error(`[Ledger] Falha ao lançar o desconto do repasse ${idRepasse}:`, e.message);
-        return { registrado: false, motivo: 'erro', erro: e.message };
-    }
-}
-
-// Baixa manual: marca como PAGO um repasse PENDENTE_PAGAMENTO da loja do usuário logado
-// e lança o desconto (valor_desconto) em repasse_lancamento para ser compensado no próximo Pix online.
-app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, res) => {
+// Situação do repasse para a tela (polling de 3 s): GET /motoboys/repasses/:id/status
+//   pagamento_confirmado = o Mercado Pago aprovou o Pix (mp_payment_id gravado)
+//   repasse_concluido    = o líquido já foi enviado ao motoboy (status PAGO)
+const ultimaConferenciaRepasse = new Map(); // id_repasse -> timestamp (fallback do webhook, no máx. 1x a cada 12 s)
+app.get('/motoboys/repasses/:id/status', token.ValidateJWT, async (req, res) => {
     try {
         const id_estabelecimento = req.id_estabelecimento;
         const idRepasse = Number(req.params.id);
@@ -6608,46 +6797,66 @@ app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, async (req, re
         if (!Number.isInteger(idRepasse) || idRepasse <= 0) {
             return res.status(400).json({ error: 'Id de repasse inválido.' });
         }
-        const r = await executeQuery(
-            `UPDATE motoboy_repasse
-                SET status = 'PAGO', pago_em = NOW(), erro_mensagem = 'Pago manualmente via Pix'
-              WHERE id_repasse = ? AND id_estabelecimento = ? AND status = 'PENDENTE_PAGAMENTO'`,
-            [idRepasse, id_estabelecimento]
-        );
+        await garantirEstruturaCobrancaRepasse();
 
-        if (!r.affectedRows) {
-            // Clique duplo / nova tentativa: se já está PAGO, só garante que o desconto está lançado (sem duplicar)
-            const atual = await executeQuery(
-                'SELECT status FROM motoboy_repasse WHERE id_repasse = ? AND id_estabelecimento = ?',
+        const ler = async () => {
+            const rows = await executeQuery(
+                `SELECT id_repasse, status, valor_bruto, valor_desconto, valor_liquido, mp_cobranca_id, mp_expira_ms,
+                        mp_payment_id, erro_mensagem
+                   FROM motoboy_repasse WHERE id_repasse = ? AND id_estabelecimento = ?`,
                 [idRepasse, id_estabelecimento]
             );
-            if (atual.length && String(atual[0].status).toUpperCase() === 'PAGO') {
-                const lanc = await registrarDescontoRepasseNoLedger(idRepasse, id_estabelecimento);
-                return res.status(200).json({
-                    message: 'Repasse já estava pago.',
-                    id_repasse: idRepasse,
-                    desconto_lancado: !!lanc.registrado
-                });
+            return rows[0] || null;
+        };
+
+        let rep = await ler();
+        if (!rep) return res.status(404).json({ error: 'Repasse não encontrado para este estabelecimento.' });
+
+        // Webhook atrasado/perdido: confere direto no Mercado Pago (com limite de frequência)
+        if (String(rep.status).toUpperCase() === 'PENDENTE_PAGAMENTO' && rep.mp_cobranca_id) {
+            const ultima = ultimaConferenciaRepasse.get(idRepasse) || 0;
+            if (Date.now() - ultima >= 12000) {
+                ultimaConferenciaRepasse.set(idRepasse, Date.now());
+                try { await conferirCobrancaRepasse(idRepasse); }
+                catch (e) { console.error(`[RepasseMotoboy] Conferência do repasse ${idRepasse}:`, e.response ? mensagemErroMP(e) : e.message); }
+                rep = await ler() || rep;
             }
-            return res.status(404).json({ error: 'Repasse pendente não encontrado para este estabelecimento.' });
         }
 
-        // Repasse já está PAGO; o lançamento nunca derruba a baixa (se falhar, um novo clique/chamada tenta de novo)
-        const lanc = await registrarDescontoRepasseNoLedger(idRepasse, id_estabelecimento);
+        const st = String(rep.status).toUpperCase();
+        if (st === 'PAGAMENTO_CONFIRMADO') {
+            executarPayoutRepasse(idRepasse).catch(e => console.error(`[RepasseMotoboy] Erro no envio do repasse ${idRepasse}:`, e.message));
+        }
+
+        const confirmado = st === 'PAGAMENTO_CONFIRMADO' || st === 'PAGO';
         return res.status(200).json({
-            message: 'Repasse marcado como pago.',
             id_repasse: idRepasse,
-            desconto_lancado: !!lanc.registrado,
-            valor_desconto_lancado: lanc.registrado ? lanc.valor : 0,
-            ...(lanc.motivo === 'erro' ? { aviso: 'Repasse pago, mas o desconto não pôde ser lançado para compensação. Veja os logs do servidor.' } : {})
+            status: st,
+            pagamento_confirmado: confirmado,
+            repasse_concluido: st === 'PAGO',
+            expirado: st === 'PENDENTE_PAGAMENTO' && Number(rep.mp_expira_ms) > 0 && Number(rep.mp_expira_ms) <= Date.now(),
+            mp_payment_id: confirmado ? rep.mp_payment_id : null,
+            valor_bruto: Number(rep.valor_bruto || 0),
+            valor_desconto: Number(rep.valor_desconto || 0),
+            valor_liquido: Number(rep.valor_liquido || 0),
+            erro: st === 'PAGAMENTO_CONFIRMADO' ? (rep.erro_mensagem || null) : null
         });
     } catch (e) {
-        console.error('[RepasseMotoboy] Erro ao marcar repasse como pago:', e);
-        return res.status(500).json({ error: e.message });
+        console.error('[RepasseMotoboy] Erro ao consultar status do repasse:', e);
+        return res.status(500).json({ error: 'Erro ao consultar o status do repasse.' });
     }
 });
 
-// Histórico: repasses já pagos ao motoboy (baixa manual ou automática) da loja do usuário logado.
+// BAIXA MANUAL DESATIVADA: o repasse só é concluído depois que o Mercado Pago confirma o pagamento do Pix.
+// A rota continua existindo apenas para responder 410 a telas antigas ainda abertas (nada é alterado no banco).
+app.post('/motoboys/repasses/:id/marcar-pago', token.ValidateJWT, (req, res) => {
+    console.warn(`[RepasseMotoboy] Tentativa de baixa manual BLOQUEADA (repasse ${req.params.id}, estab ${req.id_estabelecimento}).`);
+    return res.status(410).json({
+        error: 'A baixa manual foi desativada. O repasse é concluído automaticamente quando o Mercado Pago confirma o pagamento do Pix.'
+    });
+});
+
+// Histórico: repasses já pagos ao motoboy (Pix confirmado pelo Mercado Pago) da loja do usuário logado.
 // Filtros opcionais (query string), todos aplicados no dia do turno (data_turno; sem a coluna, dia do pagamento):
 //   ?mes=YYYY-MM                     um mês inteiro
 //   ?data_inicio=YYYY-MM-DD&data_fim=YYYY-MM-DD   período personalizado (ignorados se vier "mes")
@@ -6756,11 +6965,8 @@ app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
             if (!chave) {
                 chave_status = 'SEM_CHAVE';
             } else {
-                try {
-                    gerarPixCopiaECola({ chave, valor: 1, nome: r.nome, cidade: REPASSE_MOTOBOY_CIDADE });
-                } catch (_) {
-                    chave_status = 'INVALIDA';
-                }
+                // mesma regra do envio (Payouts): CPF, CNPJ, e-mail ou telefone
+                if (!classificarChavePix(chave)) chave_status = 'INVALIDA';
             }
             return {
                 id_motorista: r.id_motorista,
