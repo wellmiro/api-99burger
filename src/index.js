@@ -1992,6 +1992,7 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
                   error: "Pedido não encontrado." 
               });
           } else {
+              if (rota) waEnviarRastreioAposConfirmar(idPedido);
               return response.status(200).json({ 
                   id_pedido: idPedido, 
                   endereco_entrega: enderecoEntrega,
@@ -4590,6 +4591,7 @@ async function liberarReservasVencidasConn(conn, id_estabelecimento) {
            LEFT JOIN pedido p ON p.mp_payment_id = c.mp_payment_id
           WHERE c.id_estabelecimento = ?
             AND c.status = 'RESERVADO'
+            AND LEFT(c.reserva_ref, 7) <> 'repmot_'
             AND c.dt_criacao < DATE_SUB(NOW(), INTERVAL ? MINUTE)
             AND (p.id_pedido IS NULL OR COALESCE(p.mp_status, '') <> 'approved')`,
         [id_estabelecimento, minutos]
@@ -6138,6 +6140,7 @@ async function marcarRepasseFalha(idRepasse, status, mensagem, liberarPedidos) {
         [status, String(mensagem).slice(0, 500), idRepasse]
     );
     if (liberarPedidos) {
+        await liberarCompensacoes({ reservaRef: `repmot_${idRepasse}` });
         await executeQuery('UPDATE pedido SET id_repasse_motoboy = NULL WHERE id_repasse_motoboy = ?', [idRepasse]);
     }
 }
@@ -6576,7 +6579,8 @@ async function garantirEstruturaCobrancaRepasse() {
         ['mp_expira_ms', 'BIGINT NULL DEFAULT NULL'],           // validade da cobrança (epoch ms)
         ['mp_payment_id', 'VARCHAR(40) NULL DEFAULT NULL'],     // COMPROVANTE: só é gravado quando o MP confirma "approved"
         ['pix_confirmado_em', 'DATETIME NULL DEFAULT NULL'],
-        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL']    // trava do envio ao motoboy
+        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL'],   // trava do envio ao motoboy
+        ['vl_saldo_abatido', 'DECIMAL(10,2) NOT NULL DEFAULT 0']
     ];
     for (const [nome, def] of novas) {
         if (!mapa.has(nome)) {
@@ -6621,9 +6625,48 @@ async function consultarPagamentoRepasseMP(mpPaymentId) {
     return r.data || {};
 }
 
+async function reservarSaldoNoRepasse(idRepasse) {
+    const ref = `repmot_${idRepasse}`;
+    const { conn, liberar } = await obterConexaoTransacao();
+    try {
+        await queryConn(conn, 'START TRANSACTION');
+        const [rep] = await queryConn(conn,
+            'SELECT id_estabelecimento, status, vl_saldo_abatido FROM motoboy_repasse WHERE id_repasse = ? FOR UPDATE', [idRepasse]);
+        if (!rep || rep.status !== 'PENDENTE_PAGAMENTO' || Number(rep.vl_saldo_abatido) > 0) {
+            await queryConn(conn, 'ROLLBACK');
+            return Number(rep?.vl_saldo_abatido || 0);
+        }
+        const abertos = await queryConn(conn,
+            `SELECT id_lancamento, vl_motoboy_aberto, vl_comissao_aberto FROM repasse_lancamento
+              WHERE id_estabelecimento = ? AND status = 'ABERTO' AND vl_comissao_aberto > 0
+              ORDER BY id_lancamento FOR UPDATE`, [rep.id_estabelecimento]);
+        let totalCents = 0;
+        for (const l of abertos) {
+            const com = emCentavos(l.vl_comissao_aberto);
+            const quitado = emCentavos(l.vl_motoboy_aberto) === 0;
+            await queryConn(conn,
+                `UPDATE repasse_lancamento SET vl_comissao_aberto = 0, status = ?, dt_quitacao = ${quitado ? 'NOW()' : 'NULL'}
+                  WHERE id_lancamento = ?`, [quitado ? 'QUITADO' : 'ABERTO', l.id_lancamento]);
+            await queryConn(conn,
+                `INSERT INTO repasse_compensacao (id_lancamento, id_estabelecimento, reserva_ref, vl_taxa_motoboy, vl_comissao, status)
+                 VALUES (?, ?, ?, 0, ?, 'RESERVADO')`, [l.id_lancamento, rep.id_estabelecimento, ref, deCentavos(com)]);
+            totalCents += com;
+        }
+        const total = deCentavos(totalCents);
+        await queryConn(conn, 'UPDATE motoboy_repasse SET vl_saldo_abatido = ? WHERE id_repasse = ?', [total, idRepasse]);
+        await queryConn(conn, 'COMMIT');
+        return total;
+    } catch (e) {
+        try { await queryConn(conn, 'ROLLBACK'); } catch (_) { /* ignora */ }
+        throw e;
+    } finally {
+        liberar();
+    }
+}
+
 // Cria a cobrança Pix do repasse (valor_bruto = líquido do motoboy + comissão). seq = geração (chave de idempotência).
 async function criarCobrancaPixRepasse(rep, seq) {
-    const valor = deCentavos(emCentavos(rep.valor_bruto));
+    const valor = deCentavos(emCentavos(rep.valor_bruto) + emCentavos(rep.vl_saldo_abatido));
     if (!(valor > 0)) throw Object.assign(new Error('Valor do repasse inválido para gerar a cobrança.'), { definitivo: true });
 
     const emailPagador = emailValido(process.env.REPASSE_MOTOBOY_PAYER_EMAIL) ? String(process.env.REPASSE_MOTOBOY_PAYER_EMAIL).trim() : 'repasse@99burger.com';
@@ -6660,7 +6703,7 @@ async function criarCobrancaPixRepasse(rep, seq) {
 async function garantirCobrancaPixRepasse(idRepasse) {
     await garantirEstruturaCobrancaRepasse();
     const rows = await executeQuery(
-        `SELECT id_repasse, status, valor_bruto, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
+        `SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
            FROM motoboy_repasse WHERE id_repasse = ?`,
         [idRepasse]
     );
@@ -6704,6 +6747,7 @@ async function garantirCobrancaPixRepasse(idRepasse) {
 
     let cob;
     try {
+        rep.vl_saldo_abatido = await reservarSaldoNoRepasse(idRepasse);
         cob = await criarCobrancaPixRepasse(rep, seqAtual + 1);
     } catch (e) {
         const msg = e.definitivo ? e.message : mensagemErroMP(e);
@@ -6734,7 +6778,7 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
         console.error(`[RepasseMotoboy] Pagamento ${pag.id} do repasse ${rep.id_repasse} não é Pix (${pag.payment_method_id}). IGNORADO.`);
         return { confirmado: false, statusMP, divergente: true };
     }
-    if (Math.abs(Number(pag.transaction_amount || 0) - Number(rep.valor_bruto)) > 0.01) {
+    if (Math.abs(Number(pag.transaction_amount || 0) - Number(rep.valor_bruto) - Number(rep.vl_saldo_abatido || 0)) > 0.01) {
         console.error(`[RepasseMotoboy] Pagamento ${pag.id}: valor ${pag.transaction_amount} diferente do repasse ${rep.id_repasse} (${rep.valor_bruto}). IGNORADO - conferir no Mercado Pago.`);
         return { confirmado: false, statusMP, divergente: true };
     }
@@ -6748,6 +6792,11 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
     if (r.affectedRows) {
         console.log(`[RepasseMotoboy] Pagamento CONFIRMADO: repasse ${rep.id_repasse} | mp_payment_id ${pag.id} | R$ ${Number(pag.transaction_amount).toFixed(2)}`);
     }
+    await executeQuery(
+        `UPDATE repasse_compensacao SET status = 'CONFIRMADO', mp_payment_id = ?
+          WHERE reserva_ref = ? AND status = 'RESERVADO'`,
+        [String(pag.id), `repmot_${rep.id_repasse}`]
+    );
     // envia ao motoboy sem segurar a resposta do webhook (a trava no banco impede envio duplicado)
     executarPayoutRepasse(rep.id_repasse).catch(e => console.error(`[RepasseMotoboy] Erro no envio do repasse ${rep.id_repasse}:`, e.message));
     return { confirmado: true, statusMP };
@@ -6756,7 +6805,7 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
 // Confere no Mercado Pago a cobrança de um repasse e, se aprovada, confirma.
 async function conferirCobrancaRepasse(idRepasse) {
     const rows = await executeQuery(
-        'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
+        'SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
     );
     if (!rows.length) return { encontrado: false, confirmado: false };
     const rep = rows[0];
@@ -6775,7 +6824,7 @@ async function tratarWebhookRepasseMotoboy(mpPaymentId) {
     try {
         await garantirEstruturaCobrancaRepasse();
         rows = await executeQuery(
-            'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
+            'SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
             [mpPaymentId, mpPaymentId]
         );
     } catch (e) {
@@ -6941,7 +6990,7 @@ app.get('/motoboys/repasses/:id/status', token.ValidateJWT, async (req, res) => 
 
         const ler = async () => {
             const rows = await executeQuery(
-                `SELECT id_repasse, status, valor_bruto, valor_desconto, valor_liquido, mp_cobranca_id, mp_expira_ms,
+                `SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, valor_desconto, valor_liquido, mp_cobranca_id, mp_expira_ms,
                         mp_payment_id, erro_mensagem
                    FROM motoboy_repasse WHERE id_repasse = ? AND id_estabelecimento = ?`,
                 [idRepasse, id_estabelecimento]
@@ -6977,6 +7026,7 @@ app.get('/motoboys/repasses/:id/status', token.ValidateJWT, async (req, res) => 
             expirado: st === 'PENDENTE_PAGAMENTO' && Number(rep.mp_expira_ms) > 0 && Number(rep.mp_expira_ms) <= Date.now(),
             mp_payment_id: confirmado ? rep.mp_payment_id : null,
             valor_bruto: Number(rep.valor_bruto || 0),
+            vl_saldo_abatido: Number(rep.vl_saldo_abatido || 0),
             valor_desconto: Number(rep.valor_desconto || 0),
             valor_liquido: Number(rep.valor_liquido || 0),
             erro: st === 'PAGAMENTO_CONFIRMADO' ? (rep.erro_mensagem || null) : null
@@ -8463,6 +8513,7 @@ async function waTratarMensagem(sessao, sock, B, msg) {
         const idPedido = await waSalvarPinoNoPedido(sessao.id, telefone, loc.degreesLatitude, loc.degreesLongitude);
         if (idPedido) {
             await sock.sendMessage(jid, { text: `Localização recebida e enviada ao motoboy ✅ (pedido #${idPedido})` });
+            await waEnviarRastreioAposConfirmar(idPedido);
             return;
         }
     }
@@ -8998,13 +9049,28 @@ async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
 // Link público de acompanhamento ao vivo (enviado quando o pedido sai para entrega)
 const RASTREIO_URL_BASE = String(process.env.RASTREIO_URL_BASE || 'https://cardapio-cliente.vercel.app/rastrear').replace(/\/+$/, '');
 
+// Cliente confirmou a localização com o pedido já na rua: manda o rastreio
+async function waEnviarRastreioAposConfirmar(idPedido) {
+    try {
+        const [p] = await executeQuery(
+            'SELECT id_estabelecimento, fone_cliente, status, vl_entrega, local_consumo FROM pedido WHERE id_pedido = ?', [idPedido]);
+        if (!p || p.status !== 'E' || !pedidoTemEntrega(p.vl_entrega, p.local_consumo)) return;
+        const telefone = waNormalizarTelefone(p.fone_cliente);
+        if (!waTelefoneValido(telefone) || !waSessaoConectada(p.id_estabelecimento)) return;
+        await waEnviarTexto(p.id_estabelecimento, telefone,
+            `📍 Acompanhe seu pedido #${idPedido} ao vivo no mapa:\n${RASTREIO_URL_BASE}/${idPedido}`);
+    } catch (e) {
+        console.error(`[Rastreio] Falha ao enviar link do pedido #${idPedido}:`, e.message);
+    }
+}
+
 async function waNotificarStatus(idEstab, idPedido, status) {
     try {
         if (!['P', 'E', 'F'].includes(status)) return;
         if (!waSessaoConectada(idEstab)) return;
 
         const rows = await executeQuery(
-            `SELECT p.id_pedido, p.nome_cliente, p.fone_cliente, p.local_consumo, p.vl_entrega,
+            `SELECT p.id_pedido, p.nome_cliente, p.fone_cliente, p.local_consumo, p.vl_entrega, p.rota,
                     (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario
                       WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
                     e.nome AS nome_estab
@@ -9032,11 +9098,17 @@ async function waNotificarStatus(idEstab, idPedido, status) {
                 const moto = String(p.nome_motorista || '').trim().split(/\s+/)[0];
                 texto = `🛵 *Pedido #${p.id_pedido} saiu para entrega!*\n` +
                     (moto ? `Seu motoboy é o(a) *${moto}*. ` : '') +
-                    'Fique de olho, já já ele chega aí!\n\n' +
-                    `📍 Acompanhe ao vivo no mapa:\n${RASTREIO_URL_BASE}/${p.id_pedido}`;
+                    'Fique de olho, já já ele chega aí!' +
+                    (String(p.rota || '').trim() ? `\n\n📍 Acompanhe ao vivo no mapa:\n${RASTREIO_URL_BASE}/${p.id_pedido}` : '');
             }
         } else {
             texto = `✅ *Pedido #${p.id_pedido} finalizado!*\nObrigado pela preferência${saudacao}! Volte sempre. 🍔❤️`;
+        }
+
+        if ((status === 'P' || status === 'E') && !String(p.rota || '').trim()
+            && pedidoTemEntrega(p.vl_entrega, p.local_consumo)) {
+            texto += `\n\n⚠️ *Falta confirmar sua localização!* Toque no link e confirme pra o motoboy achar você:\n${WA_URL_LOCALIZACAO(p.id_pedido)}`;
+            if (status === 'E') texto += '\n\nAssim que confirmar, mandamos o link pra acompanhar o motoboy.';
         }
 
         await waEnviarTexto(idEstab, telefone, texto);
@@ -9143,7 +9215,7 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
 
         // Só pedidos em andamento e recentes (12h) aceitam localização por link público
         const rows = await executeQuery(
-            `SELECT p.id_pedido, p.id_estabelecimento, p.fone_cliente, e.latitude, e.longitude
+            `SELECT p.id_pedido, p.id_estabelecimento, p.fone_cliente, p.rota, e.latitude, e.longitude
                FROM pedido p
                INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
               WHERE p.id_pedido = ? AND p.status IN ('W','A','P','E') AND p.dt_pedido >= ?
@@ -9165,7 +9237,8 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
         // Aviso no WhatsApp em segundo plano (não atrasa nem derruba a resposta)
         if (ped.fone_cliente) {
             waEnviarTexto(ped.id_estabelecimento, ped.fone_cliente, 'Localização recebida e enviada ao motoboy ✅')
-                .catch(() => {});
+                .catch(() => {})
+                .then(() => { if (!String(ped.rota || '').trim()) return waEnviarRastreioAposConfirmar(idPedido); });
         }
         return res.json({ sucesso: true, rota: link });
     } catch (e) {
@@ -9382,7 +9455,20 @@ app.get('/pedidos/publico/:id/rastrear', async (req, res) => {
             outraEntregaNaFrente = fila.length > 0;
         }
 
+        let posicao = null;
+        if (p.id_motorista && p.status === 'E') {
+            const loc = await executeQuery(
+                `SELECT latitude, longitude, UNIX_TIMESTAMP(atualizado_em) AS ts
+                   FROM motoboy_localizacao WHERE id_motorista = ? LIMIT 1`,
+                [p.id_motorista]
+            );
+            posicao = loc[0] || null;
+        }
+
         return res.json({
+            motoboy_lat: posicao ? Number(posicao.latitude) : null,
+            motoboy_lng: posicao ? Number(posicao.longitude) : null,
+            motoboy_atualizado_em: posicao ? new Date(posicao.ts * 1000).toISOString() : null,
             expirado: false,
             id_pedido: p.id_pedido,
             status: p.status,
@@ -10022,6 +10108,23 @@ app.post('/publico/endereco-solicitacao/:token/confirmar', async (req, res) => {
         waEnviarTexto(s.id_estabelecimento, waNormalizarTelefone(s.telefone),
             `✅ Endereço confirmado!\n${completo}\nTaxa de entrega: R$ ${Number(taxa).toFixed(2).replace('.', ',')}`)
             .catch(e => console.error('[Solicitação de endereço]', e.message));
+
+        // Pedido já finalizado sem pino: grava a localização nele
+        try {
+            const semPino = await executeQuery(
+                `SELECT id_pedido, fone_cliente FROM pedido
+                  WHERE id_estabelecimento = ? AND status IN ('A','P','E') AND vl_entrega > 0
+                    AND (rota IS NULL OR rota = '') AND dt_pedido >= ?
+                  ORDER BY id_pedido DESC`,
+                [s.id_estabelecimento, waBrasiliaTexto(-2 * 60 * 60 * 1000)]);
+            const alvo = semPino.find(p => endMesmoTelefone(endTelefone(p.fone_cliente), s.telefone));
+            if (alvo) {
+                await executeQuery('UPDATE pedido SET rota = ? WHERE id_pedido = ?', [rota, alvo.id_pedido]);
+                await waEnviarRastreioAposConfirmar(alvo.id_pedido);
+            }
+        } catch (e) {
+            console.error('[Solicitação de endereço] Falha ao atualizar o pedido:', e.message);
+        }
 
         return res.json({ status: 'CONFIRMADO', endereco_completo: completo, vl_entrega: taxa, rota });
     } catch (e) {
