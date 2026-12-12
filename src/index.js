@@ -1240,7 +1240,7 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
         LEFT JOIN pedido_item i ON i.id_pedido = p.id_pedido
         WHERE p.id_estabelecimento = ?
           AND (p.status <> 'W' OR p.mp_status = 'pending')
-          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') NOT IN ('approved','pending','manual'))
+          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') NOT IN ('approved','pending','manual','cancelled','refunded'))
           ${filtro_data}
         GROUP BY 
             p.id_pedido, p.status, p.forma_pagamento, p.mp_status, p.dt_pedido,
