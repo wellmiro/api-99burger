@@ -4591,7 +4591,6 @@ async function liberarReservasVencidasConn(conn, id_estabelecimento) {
            LEFT JOIN pedido p ON p.mp_payment_id = c.mp_payment_id
           WHERE c.id_estabelecimento = ?
             AND c.status = 'RESERVADO'
-            AND LEFT(c.reserva_ref, 7) <> 'repmot_'
             AND c.dt_criacao < DATE_SUB(NOW(), INTERVAL ? MINUTE)
             AND (p.id_pedido IS NULL OR COALESCE(p.mp_status, '') <> 'approved')`,
         [id_estabelecimento, minutos]
@@ -6140,7 +6139,6 @@ async function marcarRepasseFalha(idRepasse, status, mensagem, liberarPedidos) {
         [status, String(mensagem).slice(0, 500), idRepasse]
     );
     if (liberarPedidos) {
-        await liberarCompensacoes({ reservaRef: `repmot_${idRepasse}` });
         await executeQuery('UPDATE pedido SET id_repasse_motoboy = NULL WHERE id_repasse_motoboy = ?', [idRepasse]);
     }
 }
@@ -6579,8 +6577,7 @@ async function garantirEstruturaCobrancaRepasse() {
         ['mp_expira_ms', 'BIGINT NULL DEFAULT NULL'],           // validade da cobrança (epoch ms)
         ['mp_payment_id', 'VARCHAR(40) NULL DEFAULT NULL'],     // COMPROVANTE: só é gravado quando o MP confirma "approved"
         ['pix_confirmado_em', 'DATETIME NULL DEFAULT NULL'],
-        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL'],   // trava do envio ao motoboy
-        ['vl_saldo_abatido', 'DECIMAL(10,2) NOT NULL DEFAULT 0']
+        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL']    // trava do envio ao motoboy
     ];
     for (const [nome, def] of novas) {
         if (!mapa.has(nome)) {
@@ -6625,48 +6622,9 @@ async function consultarPagamentoRepasseMP(mpPaymentId) {
     return r.data || {};
 }
 
-async function reservarSaldoNoRepasse(idRepasse) {
-    const ref = `repmot_${idRepasse}`;
-    const { conn, liberar } = await obterConexaoTransacao();
-    try {
-        await queryConn(conn, 'START TRANSACTION');
-        const [rep] = await queryConn(conn,
-            'SELECT id_estabelecimento, status, vl_saldo_abatido FROM motoboy_repasse WHERE id_repasse = ? FOR UPDATE', [idRepasse]);
-        if (!rep || rep.status !== 'PENDENTE_PAGAMENTO' || Number(rep.vl_saldo_abatido) > 0) {
-            await queryConn(conn, 'ROLLBACK');
-            return Number(rep?.vl_saldo_abatido || 0);
-        }
-        const abertos = await queryConn(conn,
-            `SELECT id_lancamento, vl_motoboy_aberto, vl_comissao_aberto FROM repasse_lancamento
-              WHERE id_estabelecimento = ? AND status = 'ABERTO' AND vl_comissao_aberto > 0
-              ORDER BY id_lancamento FOR UPDATE`, [rep.id_estabelecimento]);
-        let totalCents = 0;
-        for (const l of abertos) {
-            const com = emCentavos(l.vl_comissao_aberto);
-            const quitado = emCentavos(l.vl_motoboy_aberto) === 0;
-            await queryConn(conn,
-                `UPDATE repasse_lancamento SET vl_comissao_aberto = 0, status = ?, dt_quitacao = ${quitado ? 'NOW()' : 'NULL'}
-                  WHERE id_lancamento = ?`, [quitado ? 'QUITADO' : 'ABERTO', l.id_lancamento]);
-            await queryConn(conn,
-                `INSERT INTO repasse_compensacao (id_lancamento, id_estabelecimento, reserva_ref, vl_taxa_motoboy, vl_comissao, status)
-                 VALUES (?, ?, ?, 0, ?, 'RESERVADO')`, [l.id_lancamento, rep.id_estabelecimento, ref, deCentavos(com)]);
-            totalCents += com;
-        }
-        const total = deCentavos(totalCents);
-        await queryConn(conn, 'UPDATE motoboy_repasse SET vl_saldo_abatido = ? WHERE id_repasse = ?', [total, idRepasse]);
-        await queryConn(conn, 'COMMIT');
-        return total;
-    } catch (e) {
-        try { await queryConn(conn, 'ROLLBACK'); } catch (_) { /* ignora */ }
-        throw e;
-    } finally {
-        liberar();
-    }
-}
-
 // Cria a cobrança Pix do repasse (valor_bruto = líquido do motoboy + comissão). seq = geração (chave de idempotência).
 async function criarCobrancaPixRepasse(rep, seq) {
-    const valor = deCentavos(emCentavos(rep.valor_bruto) + emCentavos(rep.vl_saldo_abatido));
+    const valor = deCentavos(emCentavos(rep.valor_bruto));
     if (!(valor > 0)) throw Object.assign(new Error('Valor do repasse inválido para gerar a cobrança.'), { definitivo: true });
 
     const emailPagador = emailValido(process.env.REPASSE_MOTOBOY_PAYER_EMAIL) ? String(process.env.REPASSE_MOTOBOY_PAYER_EMAIL).trim() : 'repasse@99burger.com';
@@ -6703,7 +6661,7 @@ async function criarCobrancaPixRepasse(rep, seq) {
 async function garantirCobrancaPixRepasse(idRepasse) {
     await garantirEstruturaCobrancaRepasse();
     const rows = await executeQuery(
-        `SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
+        `SELECT id_repasse, status, valor_bruto, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
            FROM motoboy_repasse WHERE id_repasse = ?`,
         [idRepasse]
     );
@@ -6747,7 +6705,6 @@ async function garantirCobrancaPixRepasse(idRepasse) {
 
     let cob;
     try {
-        rep.vl_saldo_abatido = await reservarSaldoNoRepasse(idRepasse);
         cob = await criarCobrancaPixRepasse(rep, seqAtual + 1);
     } catch (e) {
         const msg = e.definitivo ? e.message : mensagemErroMP(e);
@@ -6778,7 +6735,7 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
         console.error(`[RepasseMotoboy] Pagamento ${pag.id} do repasse ${rep.id_repasse} não é Pix (${pag.payment_method_id}). IGNORADO.`);
         return { confirmado: false, statusMP, divergente: true };
     }
-    if (Math.abs(Number(pag.transaction_amount || 0) - Number(rep.valor_bruto) - Number(rep.vl_saldo_abatido || 0)) > 0.01) {
+    if (Math.abs(Number(pag.transaction_amount || 0) - Number(rep.valor_bruto)) > 0.01) {
         console.error(`[RepasseMotoboy] Pagamento ${pag.id}: valor ${pag.transaction_amount} diferente do repasse ${rep.id_repasse} (${rep.valor_bruto}). IGNORADO - conferir no Mercado Pago.`);
         return { confirmado: false, statusMP, divergente: true };
     }
@@ -6792,11 +6749,6 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
     if (r.affectedRows) {
         console.log(`[RepasseMotoboy] Pagamento CONFIRMADO: repasse ${rep.id_repasse} | mp_payment_id ${pag.id} | R$ ${Number(pag.transaction_amount).toFixed(2)}`);
     }
-    await executeQuery(
-        `UPDATE repasse_compensacao SET status = 'CONFIRMADO', mp_payment_id = ?
-          WHERE reserva_ref = ? AND status = 'RESERVADO'`,
-        [String(pag.id), `repmot_${rep.id_repasse}`]
-    );
     // envia ao motoboy sem segurar a resposta do webhook (a trava no banco impede envio duplicado)
     executarPayoutRepasse(rep.id_repasse).catch(e => console.error(`[RepasseMotoboy] Erro no envio do repasse ${rep.id_repasse}:`, e.message));
     return { confirmado: true, statusMP };
@@ -6805,7 +6757,7 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
 // Confere no Mercado Pago a cobrança de um repasse e, se aprovada, confirma.
 async function conferirCobrancaRepasse(idRepasse) {
     const rows = await executeQuery(
-        'SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
+        'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
     );
     if (!rows.length) return { encontrado: false, confirmado: false };
     const rep = rows[0];
@@ -6824,7 +6776,7 @@ async function tratarWebhookRepasseMotoboy(mpPaymentId) {
     try {
         await garantirEstruturaCobrancaRepasse();
         rows = await executeQuery(
-            'SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
+            'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
             [mpPaymentId, mpPaymentId]
         );
     } catch (e) {
@@ -6990,7 +6942,7 @@ app.get('/motoboys/repasses/:id/status', token.ValidateJWT, async (req, res) => 
 
         const ler = async () => {
             const rows = await executeQuery(
-                `SELECT id_repasse, status, valor_bruto, vl_saldo_abatido, valor_desconto, valor_liquido, mp_cobranca_id, mp_expira_ms,
+                `SELECT id_repasse, status, valor_bruto, valor_desconto, valor_liquido, mp_cobranca_id, mp_expira_ms,
                         mp_payment_id, erro_mensagem
                    FROM motoboy_repasse WHERE id_repasse = ? AND id_estabelecimento = ?`,
                 [idRepasse, id_estabelecimento]
@@ -7026,7 +6978,6 @@ app.get('/motoboys/repasses/:id/status', token.ValidateJWT, async (req, res) => 
             expirado: st === 'PENDENTE_PAGAMENTO' && Number(rep.mp_expira_ms) > 0 && Number(rep.mp_expira_ms) <= Date.now(),
             mp_payment_id: confirmado ? rep.mp_payment_id : null,
             valor_bruto: Number(rep.valor_bruto || 0),
-            vl_saldo_abatido: Number(rep.vl_saldo_abatido || 0),
             valor_desconto: Number(rep.valor_desconto || 0),
             valor_liquido: Number(rep.valor_liquido || 0),
             erro: st === 'PAGAMENTO_CONFIRMADO' ? (rep.erro_mensagem || null) : null
