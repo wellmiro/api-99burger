@@ -1033,7 +1033,7 @@ app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (reque
                 u.nome AS nome_login,
                 p.rota,
                 p.vl_total,
-                p.mp_status,
+                CASE WHEN p.mp_status = 'pending' AND p.mp_payment_id IS NULL AND p.status <> 'W' THEN NULL ELSE p.mp_status END AS mp_status,
                 CASE WHEN p.mp_status IN ('approved','manual') THEN 1 ELSE 0 END AS pago_online,
                 CASE
                     WHEN p.mp_status IN ('approved','manual') THEN p.vl_total
@@ -1215,7 +1215,7 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
             p.vl_subtotal,
             p.vl_entrega,
             p.forma_pagamento,
-            p.mp_status,
+            CASE WHEN p.mp_status = 'pending' AND p.mp_payment_id IS NULL AND p.status <> 'W' THEN NULL ELSE p.mp_status END AS mp_status,
             COALESCE(p.comprovante_enviado, 0) AS comprovante_enviado,
             p.vl_total,
             CASE 
@@ -1246,7 +1246,7 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
             p.id_pedido, p.status, p.forma_pagamento, p.mp_status, p.dt_pedido,
             p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
             p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
-            p.session_id, p.id_motorista, p.comprovante_enviado
+            p.session_id, p.id_motorista, p.comprovante_enviado, p.mp_payment_id
         ORDER BY p.id_pedido DESC
     `;
 
@@ -3005,8 +3005,8 @@ async function waIdentificarClientePdv(idEstab, p) {
 
         const result = await executeQuery(
             `INSERT INTO pedido 
-            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, session_id, rota, vl_comissao)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
+            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, session_id, rota, vl_comissao, mp_status)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00,NULL)`,
             [
                 p.id_usuario || req.id_usuario,
                 idEstab,
