@@ -330,7 +330,7 @@ async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
 
     const vl_total = Number(rows[0].vl_total) || 0;
     // Pix aprovado no Mercado Pago = pedido 100% pago, mesmo sem linha em divisao_pagamento
-    const pago_online = rows[0].mp_status === 'approved' ? 1 : 0;
+    const pago_online = ['approved', 'manual'].includes(rows[0].mp_status) ? 1 : 0;
     const vl_pago = pago_online ? vl_total : (Number(rows[0].vl_pago) || 0);
     const vl_falta = pago_online ? 0 : Math.max(0, Number((vl_total - vl_pago).toFixed(2)));
 
@@ -1034,13 +1034,13 @@ app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (reque
                 p.rota,
                 p.vl_total,
                 p.mp_status,
-                CASE WHEN p.mp_status = 'approved' THEN 1 ELSE 0 END AS pago_online,
+                CASE WHEN p.mp_status IN ('approved','manual') THEN 1 ELSE 0 END AS pago_online,
                 CASE
-                    WHEN p.mp_status = 'approved' THEN p.vl_total
+                    WHEN p.mp_status IN ('approved','manual') THEN p.vl_total
                     ELSE COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0)
                 END AS vl_pago,
                 CASE
-                    WHEN p.mp_status = 'approved' THEN 0
+                    WHEN p.mp_status IN ('approved','manual') THEN 0
                     ELSE COALESCE(p.vl_falta, p.vl_total)
                 END AS vl_falta
             FROM pedido p
@@ -1216,13 +1216,14 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
             p.vl_entrega,
             p.forma_pagamento,
             p.mp_status,
+            COALESCE(p.comprovante_enviado, 0) AS comprovante_enviado,
             p.vl_total,
             CASE 
-                WHEN p.mp_status = 'approved' THEN p.vl_total
+                WHEN p.mp_status IN ('approved','manual') THEN p.vl_total
                 ELSE COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0)
             END AS vl_pago,
             CASE 
-                WHEN p.mp_status = 'approved' THEN 0
+                WHEN p.mp_status IN ('approved','manual') THEN 0
                 ELSE COALESCE(
                     p.vl_falta,
                     GREATEST(0, p.vl_total - COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0))
@@ -1238,14 +1239,14 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
         FROM pedido p
         LEFT JOIN pedido_item i ON i.id_pedido = p.id_pedido
         WHERE p.id_estabelecimento = ?
-          AND p.status <> 'W'
-          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') <> 'approved')
+          AND (p.status <> 'W' OR p.mp_status = 'pending')
+          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') NOT IN ('approved','pending','manual'))
           ${filtro_data}
         GROUP BY 
             p.id_pedido, p.status, p.forma_pagamento, p.mp_status, p.dt_pedido,
             p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
             p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
-            p.session_id, p.id_motorista
+            p.session_id, p.id_motorista, p.comprovante_enviado
         ORDER BY p.id_pedido DESC
     `;
 
@@ -3737,6 +3738,69 @@ const atualizarStatusPedido = async (req, res) => {
 };
 
 // O Delphi usa PUT; POST mantido por compatibilidade. Mesmo handler nos dois.
+// Confirmação manual de Pix recebido direto na conta da loja
+app.post('/pedidos/:id/confirmar-pix-manual', token.ValidateJWT, async (req, res) => {
+    const id = Number(req.params.id);
+    const idEstab = req.id_estabelecimento;
+    try {
+        const buscar = async () => (await executeQuery(
+            `SELECT p.*, e.mp_access_token FROM pedido p
+              INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+              WHERE p.id_pedido = ? AND p.id_estabelecimento = ?`, [id, idEstab]))[0];
+
+        let ped = await buscar();
+        if (!ped) return res.status(404).json({ error: 'Pedido não encontrado.' });
+        if (ped.status === 'C') return res.status(409).json({ error: 'Pedido cancelado.' });
+
+        if (ped.mp_status !== 'manual') {
+            if (ped.mp_status !== 'pending') return res.status(409).json({ error: 'Pedido não está com Pix pendente.' });
+
+            if (ped.mp_payment_id) {
+                const r = await cancelarPixPendenteNoMP(ped, id);
+                if (r === 'approved') {
+                    await confirmarPixEGerarNotificacao(String(ped.mp_payment_id));
+                    return res.status(409).json({ error: 'Este Pix já foi pago pelo Mercado Pago. Atualize a lista.' });
+                }
+                if (r !== 'cancelled') return res.status(502).json({ error: 'Não foi possível cancelar a cobrança Pix. Tente novamente.' });
+            }
+
+            const upd = await executeQuery(
+                `UPDATE pedido SET mp_status = 'manual', forma_pagamento = 'PIX (Loja)', vl_falta = 0,
+                        status = CASE WHEN status = 'W' THEN 'A' ELSE status END
+                  WHERE id_pedido = ? AND id_estabelecimento = ? AND mp_status = 'pending' AND status <> 'C'`,
+                [id, idEstab]);
+            if (!upd.affectedRows) return res.status(409).json({ error: 'O pedido mudou. Atualize a lista.' });
+
+            // devolve saldo devedor antigo que estava reservado nesse Pix
+            if (ped.mp_payment_id) {
+                await liberarCompensacoes({ mpPaymentId: String(ped.mp_payment_id) })
+                    .catch(e => console.error('[Pix manual] compensação:', e.message));
+            }
+            ped = await buscar();
+        }
+
+        // mesma notificação que o Pix aprovado gera para o cardápio digital
+        const origemPdv = (String(ped.session_id || '').startsWith('wa-') || !ehPedidoCardapioDigital(ped.session_id))
+            && ped.id_usuario != null;
+        if (!origemPdv) {
+            const existe = await executeQuery(
+                "SELECT id_notificacao FROM notificacoes WHERE id_pedido = ? AND tipo = 'CARDAPIO_DIGITAL' LIMIT 1", [id]);
+            if (!existe.length) {
+                const msg = await montarMensagemNotificacaoPedido(db, ped);
+                await executeQuery(
+                    `INSERT INTO notificacoes (id_usuario, mensagem, status, dt_criacao, id_estabelecimento, tipo, id_produto, id_pedido)
+                     VALUES (0, ?, 'A', NOW(), ?, 'CARDAPIO_DIGITAL', NULL, ?)`, [msg, idEstab, id]);
+            }
+        }
+
+        const repasse = await registrarDebitoRepasse(id, idEstab, { ignorarStatus: true });
+        return res.json({ sucesso: true, repasse });
+    } catch (e) {
+        console.error('[Pix manual]', e.message);
+        return res.status(500).json({ error: 'Erro ao confirmar o Pix.' });
+    }
+});
+
 app.post('/pedidos/status/:id_pedido', token.ValidateJWT, atualizarStatusPedido);
 
 app.put('/pedidos/status/:id_pedido', token.ValidateJWT, atualizarStatusPedido);
@@ -4243,6 +4307,12 @@ function executeQuery(sql, params = []) {
 }
 
 // ===================================================================================
+// Coluna do comprovante Pix (ignora se já existir)
+(async () => {
+    try { await executeQuery('ALTER TABLE pedido ADD COLUMN comprovante_enviado TINYINT(1) NOT NULL DEFAULT 0'); }
+    catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') console.error('[Boot] comprovante_enviado:', e.message); }
+})();
+
 // VÍNCULO AUTOMÁTICO DO MOTOBOY NO PEDIDO (Cardápio Digital + Balcão/PDV)
 // Pedido com entrega (vl_entrega > 0 ou local_consumo ENTREGA/DELIVERY) grava pedido.id_motorista:
 //   1) o id_motorista enviado no payload (só se pertencer ao mesmo estabelecimento);
@@ -4391,7 +4461,7 @@ function dataExpiracaoPix(minutos) {
 // Grava o débito (taxa do motoboy + comissão) de um pedido do cardápio digital pago FORA do Pix online.
 // Só gera débito se: status = 'F' + session_id preenchido (cardápio digital) + pagamento não é Pix online.
 // Idempotente: nunca duplica o id_pedido, mesmo que o status 'F' seja salvo mais de uma vez.
-async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
+async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null, { ignorarStatus = false } = {}) {
     const params = [id_pedido];
     let filtroEstab = '';
     if (id_estabelecimento) {
@@ -4411,7 +4481,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     const p = rows[0];
 
     // Só pedido FINALIZADO gera débito
-    if (String(p.status || '').toUpperCase() !== 'F') return { registrado: false, motivo: 'pedido_nao_finalizado' };
+    if (!ignorarStatus && String(p.status || '').toUpperCase() !== 'F') return { registrado: false, motivo: 'pedido_nao_finalizado' };
 
     // Só pedido do Cardápio Digital (balcão/PDV tem session_id nulo ou vazio)
     // Exceção: pedido do PDV vindo do WhatsApp recebe session_id 'wa-...' e também gera débito
@@ -4424,7 +4494,7 @@ async function registrarDebitoRepasse(id_pedido, id_estabelecimento = null) {
     const formaPag = String(p.forma_pagamento || '').toUpperCase();
     // Só conta como pago quando o Mercado Pago aprovou: QR gerado e não pago continua devendo a comissão
     let pixAprovado = String(p.mp_status || '').toLowerCase() === 'approved';
-    if (!pixAprovado && p.mp_payment_id) {
+    if (!pixAprovado && p.mp_payment_id && p.mp_status !== 'manual') {
         try {
             // confere direto no MP, caso o webhook tenha se perdido
             const mp = await consultarPagamentoMP(p.mp_payment_id);
@@ -5543,7 +5613,14 @@ app.delete("/motoboy/zonas/:id", token.ValidateJWT, async function (req, res) {
 });
 
 // ---------- Frete: núcleo reutilizável (rota pública + validação do pedido) ----------
+const FRETE_MINIMO = 5.00;
+
 async function calcularFretePorSlug(slug, lat, lng) {
+    const calc = await calcularFreteSemPiso(slug, lat, lng);
+    return { ...calc, valor: round2(Math.max(FRETE_MINIMO, Number(calc.valor) || 0)) };
+}
+
+async function calcularFreteSemPiso(slug, lat, lng) {
     const erro = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
 
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180)
@@ -5628,7 +5705,7 @@ async function cidadeDoPino(lat, lng) {
 
 function pedidoEhEntrega(p) {
     const local = String(p.local_consumo || "DELIVERY").trim().toUpperCase();
-    return local !== "RETIRADA" || Number(p.vl_entrega) > 0;
+    return !["RETIRADA", "MESA"].includes(local) || Number(p.vl_entrega) > 0;
 }
 
 // Substitua a função validarEntregaPublica existente por esta:
@@ -5684,7 +5761,7 @@ async function validarEntregaPublica(slug, p) {
 
     // 1) recalcula o frete no servidor
     const calc = await calcularFretePorSlug(slug, lat, lng);
-    const freteServidor = round2(Number(calc.valor));
+    const freteServidor = round2(Math.max(FRETE_MINIMO, Number(calc.valor) || 0));
     const freteInformado = round2(Number(p.vl_entrega) || 0);
     if (Math.abs(freteServidor - freteInformado) > 0.01) {
         console.warn(`[Entrega] Frete divergente (${slug}): informado ${freteInformado} x servidor ${freteServidor} | pino ${lat},${lng}`);
@@ -8362,6 +8439,24 @@ async function waTratarMensagem(sessao, sock, B, msg) {
         [sessao.id, telefone.slice(0, 25), nome || null]
     );
 
+    // Comprovante (imagem/PDF) de cliente com Pix pendente hoje: só sinaliza, não aprova
+    const doc = conteudo.documentMessage;
+    if (conteudo.imageMessage || /^(application\/pdf|image\/)/i.test(doc?.mimetype || '')) {
+        try {
+            const fones = waVariantesBR(waNormalizarTelefone(telefone));
+            const pend = await executeQuery(
+                `SELECT id_pedido, fone_cliente FROM pedido
+                  WHERE id_estabelecimento = ? AND mp_status = 'pending' AND status <> 'C'
+                    AND DATE(dt_pedido) = ? AND ${SQL_FONE8}
+                  ORDER BY id_pedido DESC`,
+                [sessao.id, waBrasiliaTexto().slice(0, 10), fones[0].slice(-8)]);
+            const ped = pend.find(p => fones.includes(waNormalizarTelefone(p.fone_cliente)));
+            if (ped) await executeQuery('UPDATE pedido SET comprovante_enviado = 1 WHERE id_pedido = ?', [ped.id_pedido]);
+        } catch (e) {
+            console.error('[Comprovante]', e.message);
+        }
+    }
+
     // 2) Localização nativa do WhatsApp -> pino do pedido ativo
     const loc = conteudo.locationMessage || conteudo.liveLocationMessage;
     if (loc && loc.degreesLatitude != null && loc.degreesLongitude != null) {
@@ -8463,7 +8558,8 @@ async function brindeCandidatos(idEstab) {
 // Pedidos de entrega/retirada do telefone (confere DDD pelas variantes)
 async function brindePedidos(idEstab, fones) {
     const r = await executeQuery(
-        `SELECT id_pedido, status, vl_total, fone_cliente, (${SQL_DIGITAL}) AS digital
+        `SELECT id_pedido, status, vl_total, fone_cliente, (${SQL_DIGITAL}) AS digital,
+                COALESCE(NULLIF(vl_subtotal, 0), vl_total - COALESCE(vl_entrega, 0)) AS subtotal
            FROM pedido
           WHERE id_estabelecimento = ? AND status <> 'C' AND ${SQL_SEM_MESA} AND ${SQL_FONE8}
           ORDER BY id_pedido DESC`,
@@ -8546,6 +8642,17 @@ async function brindeFidelidade(idEstab, pedidos, telefone) {
     return { prod: escolhido, minimo: await ticketMedioCliente(idEstab, telefone) };
 }
 
+// 1º pedido sem mínimo; 2º e 3º exigem o ticket médio da loja se o anterior ficou abaixo dele
+async function brindeMinimoBoasVindas(idEstab, pedidos) {
+    if (!brindeDigitaisFinalizados(pedidos).length) return 0;
+    const anterior = pedidos.find(p => p.status === 'F');
+    const r = await executeQuery(
+        `SELECT AVG(COALESCE(NULLIF(vl_subtotal, 0), vl_total - COALESCE(vl_entrega, 0))) AS ticket
+           FROM pedido WHERE id_estabelecimento = ? AND status = 'F'`, [idEstab]);
+    const ticket = Math.round(Number(r[0]?.ticket || 0) * 100) / 100;
+    return anterior && Number(anterior.subtotal) < ticket ? ticket : 0;
+}
+
 // Devolve { brinde, faltam } para o telefone (reaproveita o brinde que ainda está válido)
 async function brindeOferecer(idEstab, telefone) {
     await brindeTabela;
@@ -8559,8 +8666,9 @@ async function brindeOferecer(idEstab, telefone) {
     if (!tipo) return { faltam, brinde: null };
 
     // Só reaproveita se o brinde aberto seguir a regra atual
+    const minimoNovo = tipo === 'NOVO' ? await brindeMinimoBoasVindas(idEstab, pedidos) : null;
     const aberto = brindes.find(b => Number(b.valido) && !Number(b.usado) && b.tipo === tipo
-        && (tipo !== 'NOVO' || Number(b.valor_minimo) === 0));
+        && (tipo !== 'NOVO' || Number(b.valor_minimo) === minimoNovo));
     if (aberto) {
         const pr = await executeQuery('SELECT nome, qtd FROM produto WHERE id_produto = ?', [aberto.id_produto]);
         if (pr[0] && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
@@ -8572,6 +8680,7 @@ async function brindeOferecer(idEstab, telefone) {
         ? await brindeBoasVindas(idEstab, pedidos)
         : await brindeFidelidade(idEstab, pedidos, telefone);
     if (!escolha) return { faltam, brinde: null };
+    if (tipo === 'NOVO') escolha.minimo = minimoNovo;
 
     const token = crypto.randomBytes(12).toString('hex');
     await executeQuery(
