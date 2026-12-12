@@ -8904,7 +8904,7 @@ function waMontarResumoPedido(p, itens, loja, { pixOnline }) {
         linhas.push(`Troco: levar troco para ${formatarBRL(p.dinheiro)} (troco de ${formatarBRL(p.troco)})`);
     }
     if (pixOnline) linhas.push('', '💠 O QR Code e o código *Pix Copia e Cola* vão nas próximas mensagens.');
-    if (entrega) {
+    if (entrega && !String(p.rota || '').trim()) {
         linhas.push('', `📍 Pra o motoboy achar rapidinho, toque no link e envie sua localização exata:\n${WA_URL_LOCALIZACAO(p.id_pedido)}`);
     }
     return linhas.join('\n');
