@@ -9159,103 +9159,110 @@ app.get('/pedidos/publico/:id/rastrear', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
         const idPedido = parseInt(req.params.id, 10);
-        if (!Number.isInteger(idPedido) || idPedido <= 0) return res.json({ expirado: true, status: null });
-
-        const agora = Date.now();
-        const recentes = (rastreioLimite.get(idPedido) || []).filter((t) => agora - t < 60 * 1000);
-        if (recentes.length >= RASTREIO_LIMITE_POR_MIN) {
-            return res.status(429).json({ error: 'Muitas consultas. Aguarde um instante.' });
+        if (!Number.isInteger(idPedido) || idPedido <= 0) {
+            return res.json({ expirado: true, status: null });
         }
-        recentes.push(agora);
-        rastreioLimite.set(idPedido, recentes);
-        if (rastreioLimite.size > 5000) rastreioLimite.clear();
 
         const rows = await executeQuery(
-            `SELECT p.id_pedido, p.status, p.id_motorista, p.id_estabelecimento, p.rota,
-                    (p.dt_pedido >= ?) AS recente
+            `SELECT p.id_pedido,
+                    p.status,
+                    p.nome_cliente,
+                    p.endereco_entrega,
+                    p.local_consumo,
+                    p.forma_pagamento,
+                    p.vl_total,
+                    p.id_motorista,
+                    p.id_estabelecimento,
+                    p.rota,
+                    DATE_FORMAT(p.dt_pedido, '%d/%m/%Y às %H:%i') AS dt_pedido_fmt,
+                    DATE_FORMAT(p.dt_pedido, '%H:%i') AS hora_pedido,
+                    (p.dt_pedido >= ?) AS recente,
+                    e.nome AS estabelecimento,
+                    e.slug,
+                    e.latitude AS loja_lat,
+                    e.longitude AS loja_lng
                FROM pedido p
+               INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
               WHERE p.id_pedido = ?
               LIMIT 1`,
             [waBrasiliaTexto(-RASTREIO_VALIDADE_PEDIDO_MS), idPedido]
         );
 
-        // Inexistente, finalizado, cancelado, fora de andamento ou velho demais: corta o mapa na hora
         if (!rows.length) return res.json({ expirado: true, status: null });
         const p = rows[0];
-        if (!RASTREIO_STATUS_ATIVOS.includes(p.status) || !Number(p.recente)) {
-            return res.json({ expirado: true, status: p.status || null });
+
+        // Se o pedido foi cancelado ou tem mais de 12h, encerra
+        if (p.status === 'C' || !Number(p.recente)) {
+            return res.json({
+                expirado: true,
+                status: p.status || null,
+                slug: p.slug || null
+            });
         }
 
-        const destino = coordsDaRota(p.rota);   // pino enviado pelo cliente / coordenadas gravadas no pedido
-        const resposta = {
-            expirado: false,
-            status: p.status,
-            motoboy_nome: null,
-            motoboy_lat: null,
-            motoboy_lng: null,
-            motoboy_rumo: null,
-            atualizado_em: null,
-            segundos_desde_atualizacao: null,
-            posicao_desatualizada: false,
-            destino_lat: destino ? destino.lat : null,
-            destino_lng: destino ? destino.lng : null,
-            outra_entrega_na_frente: false,
-        };
-
-        if (p.id_motorista && RASTREIO_STATUS_COM_MOTOBOY.includes(p.status)) {
-            // Só o primeiro nome do motoboy
+        let motoboyNome = null;
+        if (p.id_motorista) {
             const nomeRows = await executeQuery(
                 `SELECT u.nome FROM motorista m
                    LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
                   WHERE m.id_motorista = ? LIMIT 1`,
                 [p.id_motorista]
             );
-            const nome = String((nomeRows[0] && nomeRows[0].nome) || '').trim().split(/\s+/)[0];
-            resposta.motoboy_nome = nome || null;
-
-            if (await motoboyLocTabelaPronta) {
-                const loc = await executeQuery(
-                    `SELECT latitude, longitude, rumo_graus,
-                            UNIX_TIMESTAMP(atualizado_em) AS ts,
-                            TIMESTAMPDIFF(SECOND, atualizado_em, NOW()) AS seg
-                       FROM motoboy_localizacao
-                      WHERE id_motorista = ? LIMIT 1`,
-                    [p.id_motorista]
-                );
-                const c = loc.length ? coordsValidas(loc[0].latitude, loc[0].longitude) : null;
-                if (c) {
-                    const seg = Math.max(0, Number(loc[0].seg) || 0);
-                    resposta.motoboy_lat = c.lat;
-                    resposta.motoboy_lng = c.lng;
-                    resposta.motoboy_rumo = loc[0].rumo_graus == null ? null : Number(loc[0].rumo_graus);
-                    resposta.atualizado_em = new Date(Number(loc[0].ts) * 1000).toISOString();
-                    resposta.segundos_desde_atualizacao = seg;
-                    resposta.posicao_desatualizada = seg > RASTREIO_POSICAO_VELHA_SEG;
-                }
-            }
-
-            // Motoboy tem outro pedido mais antigo ainda em rota ('E')?
-            const fila = await executeQuery(
-                `SELECT 1
-                   FROM pedido o
-                   INNER JOIN pedido p ON p.id_pedido = ?
-                  WHERE o.id_motorista = p.id_motorista
-                    AND o.id_estabelecimento = p.id_estabelecimento
-                    AND o.status = 'E'
-                    AND o.id_pedido <> p.id_pedido
-                    AND (o.dt_pedido < p.dt_pedido OR (o.dt_pedido = p.dt_pedido AND o.id_pedido < p.id_pedido))
-                  LIMIT 1`,
-                [idPedido]
-            );
-            resposta.outra_entrega_na_frente = fila.length > 0;
+            motoboyNome = String((nomeRows[0] && nomeRows[0].nome) || '').trim().split(/\s+/)[0] || null;
         }
 
-        return res.json(resposta);
+        // Calcula previsão de tempo da loja até o cliente (se houver pino/endereço)
+        let minutosEstimados = null;
+        let distanciaKm = null;
+        const destino = coordsDaRota(p.rota);
+        if (destino && p.loja_lat != null && p.loja_lng != null) {
+            const km = haversineMetros(Number(p.loja_lat), Number(p.loja_lng), destino.lat, destino.lng) / 1000;
+            distanciaKm = Number((km * 1.3).toFixed(1));
+            minutosEstimados = Math.max(8, Math.round((distanciaKm / 28) * 60) + 5);
+        }
+
+        // Verifica se há outra entrega na frente do mesmo motoboy
+        let outraEntregaNaFrente = false;
+        if (p.id_motorista && p.status === 'E') {
+            const fila = await executeQuery(
+                `SELECT 1 FROM pedido o
+                  WHERE o.id_motorista = ?
+                    AND o.id_estabelecimento = ?
+                    AND o.status = 'E'
+                    AND o.id_pedido <> ?
+                    AND (o.dt_pedido < (SELECT dt_pedido FROM pedido WHERE id_pedido = ?)
+                         OR (o.dt_pedido = (SELECT dt_pedido FROM pedido WHERE id_pedido = ?) AND o.id_pedido < ?))
+                  LIMIT 1`,
+                [p.id_motorista, p.id_estabelecimento, idPedido, idPedido, idPedido, idPedido]
+            );
+            outraEntregaNaFrente = fila.length > 0;
+        }
+
+        return res.json({
+            expirado: false,
+            id_pedido: p.id_pedido,
+            status: p.status,
+            estabelecimento: p.estabelecimento,
+            slug: p.slug,
+            nome_cliente: p.nome_cliente,
+            endereco_entrega: p.endereco_entrega,
+            local_consumo: p.local_consumo,
+            forma_pagamento: p.forma_pagamento,
+            vl_total: Number(p.vl_total || 0),
+            dt_pedido_fmt: p.dt_pedido_fmt,
+            hora_pedido: p.hora_pedido,
+            motoboy_nome: motoboyNome,
+            minutos_estimados: minutosEstimados,
+            distancia_km: distanciaKm,
+            tem_destino: !!destino,
+            outra_entrega_na_frente: outraEntregaNaFrente
+        });
     } catch (e) {
         console.error('[Rastreio] Erro em GET /pedidos/publico/:id/rastrear:', e.message);
         return res.status(500).json({ error: 'Erro ao consultar o rastreamento.' });
     }
 });
+
 // ================== FIM RASTREAMENTO AO VIVO ==================
 
 // =====================================================================
