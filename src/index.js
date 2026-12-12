@@ -944,6 +944,67 @@ app.delete('/produtos/ficha/:id_ficha', token.ValidateJWT, async (req, res) => {
   }
 });
 
+// Endereços já usados pelo cliente, por nome ou telefone (sacola do PDV)
+// Precisa ficar ANTES de app.get("/pedidos/:id_pedido").
+app.get("/pedidos/enderecos-cliente", token.ValidateJWT, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const idEstab = req.id_estabelecimento;
+        const busca = String(req.query.busca || '').trim();
+        const digitos = /^[\d\s()+-]+$/.test(busca) ? soDigitos(busca) : '';
+        if (digitos ? digitos.length < 8 : busca.length < 3) return res.json({ enderecos_anteriores: [] });
+
+        const filtro = digitos ? 'RIGHT(fone_cliente, 8) = ?' : 'nome_cliente LIKE ?';
+        const valor = digitos ? digitos.slice(-8) : `%${busca.replace(/[\\%_]/g, '\\$&')}%`;
+        const pedidos = await executeQuery(
+            `SELECT nome_cliente, fone_cliente, endereco_entrega, vl_entrega, rota
+               FROM pedido
+              WHERE id_estabelecimento = ? AND status = 'F' AND ${filtro}
+              ORDER BY id_pedido DESC LIMIT 200`,
+            [idEstab, valor]);
+
+        const lista = [];
+        const vistos = new Set();
+        const incluir = (item) => {
+            const chave = chaveEnderecoCompleto(item.endereco_completo);
+            if (vistos.has(chave) || lista.length >= 8) return;
+            vistos.add(chave);
+            lista.push(item);
+        };
+        const nomes = new Map(); // telefone -> nome
+        for (const p of pedidos) {
+            const fone = endTelefone(p.fone_cliente);
+            if (fone.length >= 8 && !nomes.has(fone)) nomes.set(fone, p.nome_cliente);
+            const endereco = String(p.endereco_entrega || '').trim();
+            if (!endereco || /^retirada/i.test(endereco)) continue;
+            incluir({ endereco_completo: endereco, vl_entrega: p.vl_entrega, rota: p.rota || '', nome_cliente: p.nome_cliente, fone });
+        }
+        if (digitos && !nomes.size) nomes.set(endTelefone(digitos), '');
+
+        // cliente_endereco não tem nome: chega nela pelos telefones encontrados
+        if (await enderecosProntos) {
+            const est = await executeQuery('SELECT slug FROM estabelecimento WHERE id_estabelecimento = ?', [idEstab]);
+            for (const [fone, nome] of [...nomes].slice(0, 5)) {
+                if (fone.length < 8 || !est.length) continue;
+                for (const e of (await endListarDoCliente(idEstab, fone)).slice(0, END_LIMITE_LISTA)) {
+                    const endereco = solEnderecoTexto(e);
+                    if (!endereco || vistos.has(chaveEnderecoCompleto(endereco)) || lista.length >= 8) continue;
+                    incluir({
+                        endereco_completo: endereco,
+                        vl_entrega: await solTaxa(est[0].slug, e.latitude, e.longitude),
+                        rota: `https://www.google.com/maps?q=${Number(e.latitude)},${Number(e.longitude)}`,
+                        nome_cliente: nome, fone
+                    });
+                }
+            }
+        }
+        return res.json({ enderecos_anteriores: lista });
+    } catch (e) {
+        console.error('[Endereços PDV] Erro na busca:', e.message);
+        return res.status(500).json({ error: 'Não foi possível buscar os endereços.' });
+    }
+});
+
 app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (request, response) {
     const id_estabelecimento = request.id_estabelecimento;
     const id_pedido = request.params.id_pedido;
@@ -2422,8 +2483,8 @@ app.get("/corridas", token.ValidateJWT, async function (req, res) {
             DATE_FORMAT(p.dt_pedido, '%d/%m/%Y %H:%i') AS dt_cadastro,
             COALESCE(e.nome, 'Lanchonete') AS nome_estabelecimento,
             COALESCE(e.nome, 'Lanchonete') AS origem,
-            COALESCE(p.endereco_entrega, 'Retirada no local') AS endereco_entrega,
-            COALESCE(p.endereco_entrega, 'Retirada no local') AS destino,
+            COALESCE(NULLIF(p.endereco_entrega, ''), IF(p.vl_entrega > 0 OR p.local_consumo IN ('ENTREGA','DELIVERY'), 'Endereço no WhatsApp', 'Retirada no local')) AS endereco_entrega,
+            COALESCE(NULLIF(p.endereco_entrega, ''), IF(p.vl_entrega > 0 OR p.local_consumo IN ('ENTREGA','DELIVERY'), 'Endereço no WhatsApp', 'Retirada no local')) AS destino,
             p.vl_entrega,
             p.vl_entrega AS vl_corrida,
             p.vl_total,
@@ -2943,8 +3004,8 @@ async function waIdentificarClientePdv(idEstab, p) {
 
         const result = await executeQuery(
             `INSERT INTO pedido 
-            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, session_id, vl_comissao)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
+            (id_usuario, id_estabelecimento, nome_cliente, vl_subtotal, vl_entrega, forma_pagamento, vl_total, vl_falta, numero_mesa, numero_pessoas, status, dt_pedido, endereco_entrega, observacao, dinheiro, troco, local_consumo, fone_cliente, session_id, rota, vl_comissao)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.00)`,
             [
                 p.id_usuario || req.id_usuario,
                 idEstab,
@@ -2964,7 +3025,8 @@ async function waIdentificarClientePdv(idEstab, p) {
                 p.troco || 0,
                 p.local_consumo || null,
                 foneClientePdv,
-                sessionIdPdv
+                sessionIdPdv,
+                p.rota || null
             ]
         );
 
