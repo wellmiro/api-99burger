@@ -319,6 +319,7 @@ async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
         `SELECT 
             p.vl_total,
             p.status,
+            p.mp_status,
             COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0) AS vl_pago
          FROM pedido p
          WHERE p.id_pedido = ? AND p.id_estabelecimento = ?`,
@@ -328,15 +329,17 @@ async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
     if (rows.length === 0) return null;
 
     const vl_total = Number(rows[0].vl_total) || 0;
-    const vl_pago = Number(rows[0].vl_pago) || 0;
-    const vl_falta = Math.max(0, Number((vl_total - vl_pago).toFixed(2)));
+    // Pix aprovado no Mercado Pago = pedido 100% pago, mesmo sem linha em divisao_pagamento
+    const pago_online = rows[0].mp_status === 'approved' ? 1 : 0;
+    const vl_pago = pago_online ? vl_total : (Number(rows[0].vl_pago) || 0);
+    const vl_falta = pago_online ? 0 : Math.max(0, Number((vl_total - vl_pago).toFixed(2)));
 
     await executeQuery(
         "UPDATE pedido SET vl_falta = ? WHERE id_pedido = ? AND id_estabelecimento = ?",
         [vl_falta, id_pedido, id_estabelecimento]
     );
 
-    return { vl_total, vl_pago, vl_falta, status: rows[0].status };
+    return { vl_total, vl_pago, vl_falta, status: rows[0].status, pago_online };
 }
 
 
@@ -969,8 +972,16 @@ app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (reque
                 u.nome AS nome_login,
                 p.rota,
                 p.vl_total,
-                COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0) AS vl_pago,
-                COALESCE(p.vl_falta, p.vl_total) AS vl_falta
+                p.mp_status,
+                CASE WHEN p.mp_status = 'approved' THEN 1 ELSE 0 END AS pago_online,
+                CASE
+                    WHEN p.mp_status = 'approved' THEN p.vl_total
+                    ELSE COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0)
+                END AS vl_pago,
+                CASE
+                    WHEN p.mp_status = 'approved' THEN 0
+                    ELSE COALESCE(p.vl_falta, p.vl_total)
+                END AS vl_falta
             FROM pedido p
             LEFT JOIN usuario u ON u.id_usuario = p.id_usuario
             WHERE p.id_pedido = ? AND p.id_estabelecimento = ?
@@ -2770,61 +2781,6 @@ app.get("/estabelecimentos/:slug", function (request, response) {
         return response.status(200).json(result[0]);
     });
 });
-
-// Adicione esta rota no seu arquivo de rotas ou server.js principal
-app.get("/pedidos", token.ValidateJWT, function (request, response) {
-    const id_est = request.id_estabelecimento;
-    const { data } = request.query;
-
-    let params = [id_est];
-    let filtro_data = "";
-
-    if (data) {
-        filtro_data = " AND DATE(p.dt_pedido) >= ? ";
-        params.push(data);
-    }
-
-    const ssql = `
-        SELECT 
-            p.id_pedido,
-            p.status,
-            DATE_FORMAT(p.dt_pedido, '%d/%m/%Y %H:%i:%s') AS dt_pedido,
-            p.vl_subtotal,
-            p.vl_entrega,
-            p.forma_pagamento,
-            p.vl_total,
-            COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0) AS vl_pago,
-            COALESCE(
-                p.vl_falta,
-                GREATEST(0, p.vl_total - COALESCE((SELECT SUM(d.valor_pago) FROM divisao_pagamento d WHERE d.id_pedido = p.id_pedido), 0))
-            ) AS vl_falta,
-            p.numero_mesa,
-            p.numero_pessoas,
-            p.local_consumo,
-            p.session_id,
-            (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
-            COUNT(i.id_item) AS qtd_item,
-            p.nome_cliente
-        FROM pedido p
-        LEFT JOIN pedido_item i ON i.id_pedido = p.id_pedido
-        WHERE p.id_estabelecimento = ? AND p.status <> 'W' ${filtro_data}
-        GROUP BY 
-            p.id_pedido, p.status, p.forma_pagamento, p.dt_pedido,
-            p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
-            p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
-            p.session_id, p.id_motorista
-        ORDER BY p.id_pedido DESC
-    `;
-
-    db.query(ssql, params, function (err, result) {
-        if (err) {
-            console.error("Erro ao listar pedidos:", err);
-            return response.status(500).json({ error: "Erro interno no servidor." });
-        }
-        return response.status(200).json(result);
-    });
-});
-
 
 app.post('/pedidos/:id/atualizar_impressao', token.ValidateJWT, (req, res) => {
     const id_pedido = req.params.id;
@@ -4657,6 +4613,20 @@ async function estornarPixDoPedido(pedido, id_pedido) {
     }
 }
 
+// URL pública desta API (usada no notification_url do Mercado Pago).
+// Ordem: API_PUBLIC_URL -> RENDER_EXTERNAL_URL (definida automaticamente pelo Render) -> padrão abaixo.
+// Troque o padrão pela URL real do seu serviço no Render (ou defina PIX_WEBHOOK_URL_PADRAO).
+const PIX_WEBHOOK_URL_PADRAO = process.env.PIX_WEBHOOK_URL_PADRAO || 'https://sua-api.onrender.com';
+function urlPublicaDaApi() {
+    const candidatas = [process.env.API_PUBLIC_URL, process.env.RENDER_EXTERNAL_URL, PIX_WEBHOOK_URL_PADRAO];
+    for (const c of candidatas) {
+        const v = String(c || '').trim().replace(/\/+$/, '');
+        if (!v || v.includes('sua-api.onrender.com')) continue; // ignora o placeholder não configurado
+        return v;
+    }
+    return '';
+}
+
 const pixGerarHandler = async (req, res) => {
     let reservaRef = null; // reserva do saldo devedor (ledger) feita para este Pix
     try {
@@ -4780,9 +4750,12 @@ const pixGerarHandler = async (req, res) => {
             payer: payerData
         };
 
-        // Webhook do Mercado Pago (defina API_PUBLIC_URL no Render, ex.: https://seu-app.onrender.com)
-        if (process.env.API_PUBLIC_URL) {
-            pagamentoBody.notification_url = `${process.env.API_PUBLIC_URL.replace(/\/$/, '')}/pix/webhook`;
+        // Webhook do Mercado Pago: API_PUBLIC_URL -> RENDER_EXTERNAL_URL (o Render define sozinho) -> URL padrão
+        const webhookBaseUrl = urlPublicaDaApi();
+        if (webhookBaseUrl) {
+            pagamentoBody.notification_url = `${webhookBaseUrl}/pix/webhook`;
+        } else {
+            console.warn('[PIX] Sem URL pública para o webhook: configure API_PUBLIC_URL ou PIX_WEBHOOK_URL_PADRAO.');
         }
 
         // QR Code com validade (o saldo reservado no ledger precisa de um prazo para ser liberado)
@@ -9886,6 +9859,42 @@ app.post('/publico/endereco-solicitacao/:token/confirmar', async (req, res) => {
     }
 });
 // ================== FIM CONFIRMAÇÃO DE ENDEREÇO ==================
+
+// Varredura automática a cada 15s: confirma no Mercado Pago qualquer Pix pendente das últimas 3h
+let varreduraPixEmExecucao = false;
+async function varrerPixPendentesAutomatico() {
+    if (varreduraPixEmExecucao) return;
+    varreduraPixEmExecucao = true;
+    try {
+        const pendentes = await executeQuery(
+            `SELECT id_pedido, mp_payment_id
+               FROM pedido
+              WHERE mp_payment_id IS NOT NULL
+                AND COALESCE(mp_status, '') = 'pending'
+                AND status <> 'C'
+                AND dt_pedido >= ?
+              ORDER BY id_pedido DESC
+              LIMIT 50`,
+            [waBrasiliaTexto(-3 * 60 * 60 * 1000)] // dt_pedido é gravado em horário de Brasília (UTC-3)
+        );
+        for (const p of pendentes) {
+            try {
+                const r = await confirmarPixEGerarNotificacao(String(p.mp_payment_id));
+                if (r.pago) {
+                    console.log(`✅ [PIX Auto] Pedido #${p.id_pedido} confirmado automaticamente!`);
+                }
+            } catch (e) {
+                console.warn(`[PIX Auto] Falha ao conferir pedido #${p.id_pedido}:`, e.message);
+            }
+        }
+    } catch (e) {
+        console.error("[PIX Auto] Erro na varredura:", e.message);
+    } finally {
+        varreduraPixEmExecucao = false;
+    }
+}
+setInterval(varrerPixPendentesAutomatico, 15 * 1000);
+setTimeout(varrerPixPendentesAutomatico, 10 * 1000);
 
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
