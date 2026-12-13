@@ -8472,6 +8472,11 @@ async function waTratarMensagem(sessao, sock, B, msg) {
     // 3) Saudação automática (no máximo 1 a cada 6h por cliente)
     const idade = Date.now() / 1000 - waTimestampSeg(msg.messageTimestamp);
     if (idade > WA_SAUDACAO_IDADE_MAX_SEG) return;
+    // 4) Resposta de avaliação (nota 1 a 5 / comentário)
+    const texto = conteudo.conversation || conteudo.extendedTextMessage?.text;
+    if (texto && await avalTratarWhatsApp(sessao.id, sock, jid, telefone, texto)) return;
+
+    // 5) Saudação
     await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome);
 }
 
@@ -9009,7 +9014,7 @@ async function waEnviarRastreioAposConfirmar(idPedido) {
         const telefone = waNormalizarTelefone(p.fone_cliente);
         if (!waTelefoneValido(telefone) || !waSessaoConectada(p.id_estabelecimento)) return;
         await waEnviarTexto(p.id_estabelecimento, telefone,
-            `📍 Acompanhe seu pedido #${idPedido} ao vivo no mapa:\n${RASTREIO_URL_BASE}/${idPedido}`);
+            `📍 Acompanhe seu pedido #${idPedido} ao vivo no mapa:\n${avalLink(idPedido)}`);
     } catch (e) {
         console.error(`[Rastreio] Falha ao enviar link do pedido #${idPedido}:`, e.message);
     }
@@ -9050,10 +9055,12 @@ async function waNotificarStatus(idEstab, idPedido, status) {
                 texto = `🛵 *Pedido #${p.id_pedido} saiu para entrega!*\n` +
                     (moto ? `Seu motoboy é o(a) *${moto}*. ` : '') +
                     'Fique de olho, já já ele chega aí!' +
-                    (String(p.rota || '').trim() ? `\n\n📍 Acompanhe ao vivo no mapa:\n${RASTREIO_URL_BASE}/${p.id_pedido}` : '');
+                    (String(p.rota || '').trim() ? `\n\n📍 Acompanhe ao vivo no mapa:\n${avalLink(p.id_pedido)}` : '');
             }
         } else {
-            texto = `✅ *Pedido #${p.id_pedido} finalizado!*\nObrigado pela preferência${saudacao}! Volte sempre. 🍔❤️`;
+            texto = `✅ *Pedido #${p.id_pedido} finalizado!*\nObrigado pela preferência${saudacao}! 🍔❤️` +
+                `\n\n⭐ *Como foi?* Avalie aqui:\n${avalLink(p.id_pedido)}` +
+                `\n\nOu responda com uma nota de 1 a 5. Ex.: *5 - estava ótimo*`;
         }
 
         if ((status === 'P' || status === 'E') && !String(p.rota || '').trim()
@@ -10122,6 +10129,199 @@ setInterval(varrerPixPendentesAutomatico, 15 * 1000);
 setTimeout(varrerPixPendentesAutomatico, 10 * 1000);
 
 const port = process.env.PORT || 3000;
+// ================== AVALIAÇÃO DE PEDIDOS ==================
+const AVAL_SEGREDO = process.env.AVALIACAO_SECRET || process.env.MP_ACCESS_TOKEN;
+const AVAL_PRAZO_LINK_MS = 7 * 24 * 60 * 60 * 1000;     // prazo para avaliar pelo link
+const AVAL_PRAZO_ZAP_MS = 12 * 60 * 60 * 1000;          // prazo para responder a nota no WhatsApp
+
+if (!AVAL_SEGREDO) console.warn('[Avaliação] Configure AVALIACAO_SECRET: sem ele o link não valida.');
+
+// Assinatura do link: impede avaliar o pedido dos outros só trocando o número
+function avalAssinatura(idPedido) {
+    if (!AVAL_SEGREDO) return '';
+    return require('crypto').createHmac('sha256', AVAL_SEGREDO)
+        .update(`avaliacao:${Number(idPedido)}`).digest('hex').slice(0, 16);
+}
+const avalLink = (idPedido) => `${RASTREIO_URL_BASE}/${idPedido}?a=${avalAssinatura(idPedido)}`;
+
+// Grava a nota. A UNIQUE KEY em id_pedido garante uma avaliação por pedido.
+async function avalGravar(p, estrelas, comentario, origem) {
+    try {
+        await executeQuery(
+            `INSERT INTO pedido_avaliacao
+                (id_estabelecimento, id_pedido, telefone, nome_cliente, estrelas, comentario, origem, visivel_cardapio, criado_em)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [p.id_estabelecimento, p.id_pedido,
+             waNormalizarTelefone(p.fone_cliente).slice(0, 25) || null,
+             String(p.nome_cliente || '').trim().slice(0, 120) || null,
+             estrelas, String(comentario || '').trim().slice(0, 1000) || null,
+             origem, estrelas >= 4 ? 1 : 0, waBrasiliaTexto()]);
+        return true;
+    } catch (e) {
+        if (e.code === 'ER_DUP_ENTRY') return false;
+        throw e;
+    }
+}
+
+async function avalBuscarPedido(idPedido) {
+    const [p] = await executeQuery(
+        `SELECT p.id_pedido, p.id_estabelecimento, p.status, p.session_id, p.fone_cliente, p.nome_cliente,
+                (p.dt_pedido >= ?) AS no_prazo, e.nome AS estabelecimento, e.slug
+           FROM pedido p
+           INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+          WHERE p.id_pedido = ? LIMIT 1`,
+        [waBrasiliaTexto(-AVAL_PRAZO_LINK_MS), idPedido]);
+    return p || null;
+}
+
+// Vale a assinatura do link OU o session_id do aparelho que fez o pedido
+function avalAutorizado(p, assinatura, sessionId) {
+    const esperada = avalAssinatura(p.id_pedido);
+    if (esperada && assinatura === esperada) return true;
+    const s = String(p.session_id || '');
+    return !!s && !s.startsWith('wa-') && s === sessionId;
+}
+
+// Situação da avaliação (tela de rastreio/conclusão)
+app.get('/pedidos/publico/:id/avaliacao', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const p = await avalBuscarPedido(parseInt(req.params.id, 10) || 0);
+        if (!p || !avalAutorizado(p, String(req.query.a || ''), String(req.query.session_id || ''))) {
+            return res.status(404).json({ error: 'Pedido não encontrado.' });
+        }
+        const [a] = await executeQuery(
+            'SELECT estrelas, comentario FROM pedido_avaliacao WHERE id_pedido = ? LIMIT 1', [p.id_pedido]);
+        return res.json({
+            id_pedido: p.id_pedido,
+            estabelecimento: p.estabelecimento,
+            slug: p.slug,
+            pode_avaliar: !a && p.status === 'F' && !!Number(p.no_prazo),
+            avaliacao: a || null
+        });
+    } catch (e) {
+        console.error('[Avaliação] GET:', e.message);
+        return res.status(500).json({ error: 'Erro ao consultar a avaliação.' });
+    }
+});
+
+// Envio da nota pelo cardápio digital
+app.post('/pedidos/publico/:id/avaliacao', async (req, res) => {
+    try {
+        if (endExcedeu(`aval:${endIp(req)}`, 20, 10 * 60 * 1000)) {
+            return res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos.' });
+        }
+        const { estrelas, comentario, a, session_id } = req.body || {};
+        const nota = Number(estrelas);
+        if (!Number.isInteger(nota) || nota < 1 || nota > 5) {
+            return res.status(400).json({ error: 'Escolha de 1 a 5 estrelas.' });
+        }
+        const p = await avalBuscarPedido(parseInt(req.params.id, 10) || 0);
+        if (!p || !avalAutorizado(p, String(a || ''), String(session_id || ''))) {
+            return res.status(404).json({ error: 'Pedido não encontrado.' });
+        }
+        if (p.status !== 'F') return res.status(409).json({ error: 'Você poderá avaliar após a entrega.' });
+        if (!Number(p.no_prazo)) return res.status(409).json({ error: 'O prazo para avaliar terminou.' });
+        if (!await avalGravar(p, nota, comentario, 'DIGITAL')) {
+            return res.status(409).json({ error: 'Este pedido já foi avaliado.' });
+        }
+        return res.json({ sucesso: true });
+    } catch (e) {
+        console.error('[Avaliação] POST:', e.message);
+        return res.status(500).json({ error: 'Erro ao salvar a avaliação.' });
+    }
+});
+
+// Topo do cardápio: média de TODAS as notas + elogios (4 e 5) com comentário
+app.get('/cardapio_digital/:slug/avaliacoes', async (req, res) => {
+    try {
+        const idEstab = await endIdEstabelecimento(req.params.slug);
+        if (!idEstab) return res.status(404).json({ error: 'Estabelecimento não encontrado.' });
+
+        const [r] = await executeQuery(
+            'SELECT COUNT(*) AS total, AVG(estrelas) AS media FROM pedido_avaliacao WHERE id_estabelecimento = ?', [idEstab]);
+        const elogios = await executeQuery(
+            `SELECT nome_cliente, estrelas, comentario, DATE_FORMAT(criado_em, '%d/%m/%Y') AS data
+               FROM pedido_avaliacao
+              WHERE id_estabelecimento = ? AND visivel_cardapio = 1 AND estrelas >= 4
+                AND comentario IS NOT NULL AND comentario <> ''
+              ORDER BY criado_em DESC LIMIT 10`, [idEstab]);
+
+        return res.json({
+            total: Number(r.total),
+            media: r.total ? Number(Number(r.media).toFixed(1)) : null,
+            elogios: elogios.map(e => {
+                const primeiro = String(e.nome_cliente || '').trim().split(/\s+/)[0];
+                return {
+                    nome: primeiro && primeiro !== '-' ? primeiro : 'Cliente',
+                    estrelas: e.estrelas, comentario: e.comentario, data: e.data
+                };
+            })
+        });
+    } catch (e) {
+        console.error('[Avaliação] resumo:', e.message);
+        return res.status(500).json({ error: 'Erro ao consultar as avaliações.' });
+    }
+});
+
+// "5", "nota 4", "5 estrelas", "3 - demorou", "5 muito bom", "⭐⭐⭐⭐⭐"
+// Não pega "2 x-salada": texto depois do número exige pontuação, "estrelas" ou palavra de opinião
+function avalInterpretar(texto) {
+    const t = String(texto || '').trim();
+    const emojis = t.match(/^((?:⭐\uFE0F?\s*){1,5})(?!\s*⭐)([\s\S]*)$/u);
+    if (emojis) return { nota: (emojis[1].match(/⭐/g) || []).length, comentario: emojis[2].trim() };
+    const m = t.match(/^(?:nota\s*)?([1-5])(?!\d)\s*([\s\S]*)$/i);
+    if (!m) return null;
+    let resto = m[2].trim();
+    const marcador = /^(estrelas?\b|⭐(\uFE0F)?|[-–,.!:;])+\s*/i;
+    const opiniao = /^(muito|[óo]tim|top|bom|boa|excelente|show|perfeit|adorei|amei|gostei|tudo|ruim|p[ée]ssim|demor)/i;
+    if (resto && !marcador.test(resto) && !opiniao.test(resto)) return null;
+    resto = resto.replace(marcador, '').trim();
+    return { nota: Number(m[1]), comentario: resto };
+}
+
+// Trata resposta de avaliação no WhatsApp. true = mensagem consumida
+async function avalTratarWhatsApp(idEstab, sock, jid, telefone, texto) {
+    const fones = waVariantesBR(waNormalizarTelefone(telefone));
+    const resposta = avalInterpretar(texto);
+
+    // Último pedido do cliente: se ele já abriu outro, "2" não é nota
+    const pedidos = await executeQuery(
+        `SELECT id_pedido, id_estabelecimento, status, fone_cliente, nome_cliente FROM pedido
+          WHERE id_estabelecimento = ? AND status <> 'C' AND dt_pedido >= ? AND ${SQL_FONE8}
+          ORDER BY id_pedido DESC LIMIT 5`,
+        [idEstab, waBrasiliaTexto(-AVAL_PRAZO_ZAP_MS), fones[0].slice(-8)]);
+    const p = pedidos.find(x => fones.includes(waNormalizarTelefone(x.fone_cliente)));
+    if (!p || p.status !== 'F') return false;
+
+    const [a] = await executeQuery(
+        `SELECT id_avaliacao, comentario, origem, (criado_em >= ?) AS agora_pouco
+           FROM pedido_avaliacao WHERE id_pedido = ? LIMIT 1`,
+        [waBrasiliaTexto(-5 * 60 * 1000), p.id_pedido]);
+
+    if (!a) {
+        if (!resposta) return false;
+        if (!await avalGravar(p, resposta.nota, resposta.comentario, 'WHATSAPP')) return true;
+        const agradece = resposta.nota >= 4 ? 'Obrigado pela avaliação! ❤️' : 'Obrigado por avisar, vamos melhorar. 🙏';
+        await sock.sendMessage(jid, {
+            text: `${agradece}${resposta.comentario ? '' : '\nSe quiser, mande agora um comentário ou sugestão.'}`
+        });
+        return true;
+    }
+
+    // Comentário enviado logo depois da nota (ignora perguntas e novos pedidos)
+    const t = String(texto || '').trim();
+    if (a.origem === 'WHATSAPP' && !a.comentario && Number(a.agora_pouco) && !resposta && t.length >= 3
+        && !/\?|quero|pedir|card[áa]pio|manda|entrega|pix/i.test(t)) {
+        await executeQuery('UPDATE pedido_avaliacao SET comentario = ? WHERE id_avaliacao = ?',
+            [t.slice(0, 1000), a.id_avaliacao]);
+        await sock.sendMessage(jid, { text: 'Anotado, obrigado! 😊' });
+        return true;
+    }
+    return false;
+}
+// ================== FIM AVALIAÇÃO ==================
+
 app.listen(port, () => {
     console.log(`API 99Burger rodando na porta ${port}`);
 });
