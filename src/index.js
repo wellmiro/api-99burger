@@ -3642,6 +3642,11 @@ const atualizarStatusPedido = async (req, res) => {
             return res.status(409).json({ error: "Pedido cancelado. Não é possível alterar o status." });
         }
 
+        // Pedido já finalizado não pode ser cancelado (estoque já baixado e repasse do motoboy já registrado)
+        if (status === 'C' && statusAnterior === 'F') {
+            return res.status(409).json({ error: "Pedido já finalizado não pode ser cancelado." });
+        }
+
         // 1. CANCELADO: devolve o dinheiro do Pix (se pago) ou cancela a cobrança (se pendente).
         //    Se o estorno falhar, lança erro e o pedido NÃO é marcado como cancelado.
         let mpStatusNovo = null;
@@ -3689,6 +3694,24 @@ const atualizarStatusPedido = async (req, res) => {
                 await cancelarDebitoRepasse(id_pedido);
             } catch (ledgerErr) {
                 console.error(`[Ledger] Erro ao reverter repasse do pedido ${id_pedido}:`, ledgerErr.message);
+            }
+
+            // Limpa resquícios do pedido cancelado (mantém o registro no histórico)
+            try {
+                await executeQuery(
+                    "UPDATE notificacoes SET status = 'C' WHERE id_pedido = ? AND id_estabelecimento = ? AND status = 'A'",
+                    [id_pedido, id_estabelecimento]
+                );
+            } catch (notifErr) {
+                console.error(`[Cancelamento] Erro ao cancelar notificação do pedido ${id_pedido}:`, notifErr.message);
+            }
+            try {
+                await executeQuery(
+                    "UPDATE promo_brinde SET id_pedido = NULL, usado_em = NULL WHERE id_pedido = ? AND id_estabelecimento = ?",
+                    [id_pedido, id_estabelecimento]
+                );
+            } catch (brindeErr) {
+                console.error(`[Cancelamento] Erro ao liberar brinde do pedido ${id_pedido}:`, brindeErr.message);
             }
         } else if (status === 'F' && statusAnterior !== 'F') {
             try {
