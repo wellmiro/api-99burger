@@ -1898,16 +1898,30 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
 
 
 
-  app.delete("/pedidos/:id_pedido", token.ValidateJWT, async function (request, response) {
+    app.delete("/pedidos/:id_pedido", token.ValidateJWT, async function (request, response) {
     const idPedido = request.params.id_pedido;
     const id_estabelecimento = request.id_estabelecimento;
 
     try {
+        const check = await executeQuery(
+            "SELECT status, id_repasse_motoboy FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ? LIMIT 1",
+            [idPedido, id_estabelecimento]
+        );
+        if (!check.length) {
+            return response.status(404).json({ error: "Pedido não encontrado." });
+        }
+        if (check[0].status === 'F' || check[0].id_repasse_motoboy != null) {
+            return response.status(409).json({ error: "Pedido já finalizado ou vinculado a repasse não pode ser excluído." });
+        }
+
         try {
             await cancelarDebitoRepasse(idPedido, id_estabelecimento);
         } catch (ledgerErr) {
             console.error(`[Ledger] Erro ao cancelar repasse do pedido excluído ${idPedido}:`, ledgerErr.message);
         }
+        await executeQuery("DELETE FROM notificacoes WHERE id_pedido = ? AND id_estabelecimento = ?", [idPedido, id_estabelecimento]);
+        await executeQuery("DELETE FROM pedido_avaliacao WHERE id_pedido = ? AND id_estabelecimento = ?", [idPedido, id_estabelecimento]);
+        await executeQuery("UPDATE promo_brinde SET id_pedido = NULL, usado_em = NULL WHERE id_pedido = ? AND id_estabelecimento = ?", [idPedido, id_estabelecimento]);
         await executeQuery("DELETE FROM divisao_pagamento WHERE id_pedido = ?", [idPedido]);
         await executeQuery("DELETE FROM pedido_item WHERE id_pedido = ?", [idPedido]);
         await executeQuery("DELETE FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?", [idPedido, id_estabelecimento]);
@@ -1920,6 +1934,7 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
         return response.status(500).json({ error: err.message });
     }
 });
+
 
   app.put("/pedidos/numero_pessoas/:id_pedido", token.ValidateJWT, function (request, response) {
 
