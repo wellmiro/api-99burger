@@ -8295,10 +8295,23 @@ const WA_SAUDACAO_IDADE_MAX_SEG = 15 * 60;       // não saúda mensagem "velha"
 const WA_URL_CARDAPIO = (slug) => `https://cardapio-cliente.vercel.app/cardapio_digital/${slug}`;
 const WA_URL_LOCALIZACAO = (idPedido) => `https://cardapio-cliente.vercel.app/localizacao/${idPedido}`;
 
-const waSessoes = new Map();                     // id_estabelecimento -> sessão em memória
+const waSessoes = new Map();                     // `${id_estabelecimento}_${slot}` -> sessão em memória
 let waBaileysPromise = null;
 let waVersaoCache = null;                        // { version, ate }
 let waEncerrandoServidor = false;
+let waSlotsProntos = false;                      // true quando o banco já aceita 2 aparelhos por loja (índice único com slot)
+
+// ---- MULTI-SLOT: cada loja pode ter 2 aparelhos (slot 1 = principal, slot 2 = secundário) ----
+const WA_SLOT_PADRAO = 1;
+function waNormalizarSlot(v) { return Number(v) === 2 ? 2 : WA_SLOT_PADRAO; }
+function waChaveSessao(idEstab, slot) { return `${Number(idEstab)}_${waNormalizarSlot(slot)}`; }
+// Lê ?slot= (ou body.slot). Ausente = 1. Devolve null se vier algo diferente de 1 ou 2.
+function waLerSlot(req) {
+    const bruto = (req.query && req.query.slot !== undefined) ? req.query.slot : (req.body && req.body.slot);
+    if (bruto === undefined || bruto === null || bruto === '') return WA_SLOT_PADRAO;
+    const n = Number(bruto);
+    return n === 1 || n === 2 ? n : null;
+}
 
 function waEsperar(ms) { return new Promise((r) => setTimeout(r, ms)); }
 function waComTimeout(promise, ms, rotulo) {
@@ -8328,15 +8341,46 @@ async function waVersaoWhatsApp(B) {
 // ----------------------------------------------------------------------------------
 // TABELAS (criadas sozinhas, se não existirem)
 // ----------------------------------------------------------------------------------
+// Migração idempotente: colunas novas + índice único (id_estabelecimento, slot, chave).
+// Sem o índice novo, o slot 2 sobrescreveria as credenciais do slot 1 (ON DUPLICATE KEY).
+async function waMigrarMultiSlot() {
+    try {
+        for (const sql of [
+            'ALTER TABLE whatsapp_sessao ADD COLUMN slot TINYINT NOT NULL DEFAULT 1 AFTER id_estabelecimento',
+            'ALTER TABLE whatsapp_contato_recente ADD COLUMN ultimo_slot TINYINT NOT NULL DEFAULT 1',
+            'ALTER TABLE pedido ADD COLUMN slot_whatsapp TINYINT NOT NULL DEFAULT 1'
+        ]) {
+            try { await executeQuery(sql); }
+            catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') throw e; }
+        }
+        const idx = await executeQuery(
+            `SELECT COUNT(*) AS n FROM information_schema.STATISTICS
+              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_sessao'
+                AND INDEX_NAME = 'uq_whatsapp_sessao' AND COLUMN_NAME = 'slot'`
+        );
+        if (!Number(idx && idx[0] && idx[0].n)) {
+            await executeQuery(
+                'ALTER TABLE whatsapp_sessao DROP INDEX uq_whatsapp_sessao, ADD UNIQUE KEY uq_whatsapp_sessao (id_estabelecimento, slot, chave)'
+            );
+            console.log('[WhatsApp] Índice uq_whatsapp_sessao atualizado para (id_estabelecimento, slot, chave).');
+        }
+        waSlotsProntos = true;
+    } catch (e) {
+        waSlotsProntos = false;
+        console.error('[WhatsApp] Falha na migração multi-slot (slot 2 ficará bloqueado):', e.message);
+    }
+}
+
 async function waCriarTabelas() {
     await executeQuery(`
         CREATE TABLE IF NOT EXISTS whatsapp_sessao (
             id INT AUTO_INCREMENT PRIMARY KEY,
             id_estabelecimento INT NOT NULL,
+            slot TINYINT NOT NULL DEFAULT 1,
             chave VARCHAR(190) NOT NULL,
             valor LONGTEXT NOT NULL,
             atualizado_em TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            UNIQUE KEY uq_whatsapp_sessao (id_estabelecimento, chave)
+            UNIQUE KEY uq_whatsapp_sessao (id_estabelecimento, slot, chave)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
     await executeQuery(`
@@ -8347,10 +8391,12 @@ async function waCriarTabelas() {
             nome_whatsapp VARCHAR(120) NULL,
             ultima_mensagem_em DATETIME NULL,
             saudacao_enviada_em DATETIME NULL,
+            ultimo_slot TINYINT NOT NULL DEFAULT 1,
             UNIQUE KEY uq_whatsapp_contato (id_estabelecimento, telefone),
             KEY idx_whatsapp_contato_recente (id_estabelecimento, ultima_mensagem_em)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
+    await waMigrarMultiSlot();
 }
 const waTabelasProntas = waCriarTabelas().then(() => true).catch((e) => {
     console.error('[WhatsApp] Falha ao criar tabelas:', e.message);
@@ -8368,10 +8414,11 @@ async function waUsarAuthStateMySQL(idEstab, B, sessao) {
     const { BufferJSON, initAuthCreds, proto } = B;
     const serializar = (v) => JSON.stringify(v, BufferJSON.replacer);
     const desserializar = (s) => JSON.parse(s, BufferJSON.reviver);
+    const slot = sessao.slot;
 
     const linha = await executeQuery(
-        "SELECT valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave = 'creds' LIMIT 1",
-        [idEstab]
+        "SELECT valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND slot = ? AND chave = 'creds' LIMIT 1",
+        [idEstab, slot]
     );
     const creds = linha.length ? desserializar(linha[0].valor) : initAuthCreds();
 
@@ -8382,10 +8429,10 @@ async function waUsarAuthStateMySQL(idEstab, B, sessao) {
         filaCreds = filaCreds.then(async () => {
             if (sessao.encerrada) return;
             await executeQuery(
-                "INSERT INTO whatsapp_sessao (id_estabelecimento, chave, valor) VALUES (?, 'creds', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)",
-                [idEstab, serializar(creds)]
+                "INSERT INTO whatsapp_sessao (id_estabelecimento, slot, chave, valor) VALUES (?, ?, 'creds', ?) ON DUPLICATE KEY UPDATE valor = VALUES(valor)",
+                [idEstab, slot, serializar(creds)]
             );
-        }).catch((e) => console.error(`[WhatsApp ${idEstab}] Falha ao salvar credenciais:`, e.message));
+        }).catch((e) => console.error(`[WhatsApp ${idEstab}/${slot}] Falha ao salvar credenciais:`, e.message));
         return filaCreds;
     };
 
@@ -8395,8 +8442,8 @@ async function waUsarAuthStateMySQL(idEstab, B, sessao) {
             if (!ids || !ids.length) return saida;
             const mapa = new Map(ids.map((id) => [waChaveDb(`${type}-${id}`), id]));
             const rows = await executeQuery(
-                'SELECT chave, valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave IN (?)',
-                [idEstab, [...mapa.keys()]]
+                'SELECT chave, valor FROM whatsapp_sessao WHERE id_estabelecimento = ? AND slot = ? AND chave IN (?)',
+                [idEstab, slot, [...mapa.keys()]]
             );
             for (const r of rows) {
                 const id = mapa.get(r.chave);
@@ -8415,17 +8462,17 @@ async function waUsarAuthStateMySQL(idEstab, B, sessao) {
                     const valor = data[type][id];
                     const chave = waChaveDb(`${type}-${id}`);
                     if (valor === null || valor === undefined) apagar.push(chave);
-                    else gravar.push([idEstab, chave, serializar(valor)]);
+                    else gravar.push([idEstab, slot, chave, serializar(valor)]);
                 }
             }
             if (gravar.length) {
                 await executeQuery(
-                    'INSERT INTO whatsapp_sessao (id_estabelecimento, chave, valor) VALUES ? ON DUPLICATE KEY UPDATE valor = VALUES(valor)',
+                    'INSERT INTO whatsapp_sessao (id_estabelecimento, slot, chave, valor) VALUES ? ON DUPLICATE KEY UPDATE valor = VALUES(valor)',
                     [gravar]
                 );
             }
             if (apagar.length) {
-                await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ? AND chave IN (?)', [idEstab, apagar]);
+                await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ? AND slot = ? AND chave IN (?)', [idEstab, slot, apagar]);
             }
         }
     };
@@ -8471,27 +8518,65 @@ async function waResolverJid(sock, telefone) {
     return `${d}@s.whatsapp.net`;
 }
 
-function waSessaoConectada(idEstab) {
-    const s = waSessoes.get(Number(idEstab));
-    return s && s.status === 'CONECTADO' && s.sock ? s : null;
+// Com slot: só aquele aparelho. Sem slot: qualquer aparelho conectado da loja (slot 1 primeiro).
+function waSessaoConectada(idEstab, slot) {
+    const ver = (n) => {
+        const s = waSessoes.get(waChaveSessao(idEstab, n));
+        return s && s.status === 'CONECTADO' && s.sock ? s : null;
+    };
+    if (slot !== undefined && slot !== null) return ver(waNormalizarSlot(slot));
+    return ver(1) || ver(2);
 }
 
-async function waEnviarTexto(idEstab, telefone, texto) {
-    const s = waSessaoConectada(idEstab);
+// Aparelho em que o cliente falou por último (whatsapp_contato_recente.ultimo_slot);
+// sem contato registrado, usa o slot salvo no pedido; sem nada, slot 1.
+async function waSlotPreferido(idEstab, telefone, slotPedido) {
+    try {
+        const fones = waVariantesBR(waNormalizarTelefone(telefone)).map((f) => f.slice(0, 25));
+        if (fones.length && waTelefoneValido(fones[0])) {
+            const r = await executeQuery(
+                `SELECT ultimo_slot FROM whatsapp_contato_recente
+                  WHERE id_estabelecimento = ? AND telefone IN (?)
+                  ORDER BY ultima_mensagem_em DESC LIMIT 1`,
+                [idEstab, fones]
+            );
+            if (r.length && r[0].ultimo_slot) return waNormalizarSlot(r[0].ultimo_slot);
+        }
+    } catch (e) {
+        console.warn(`[WhatsApp ${idEstab}] Não consegui ler o último slot do contato:`, e.message);
+    }
+    return slotPedido ? waNormalizarSlot(slotPedido) : WA_SLOT_PADRAO;
+}
+
+// Sessão para ENVIAR: a preferida; se estiver offline, cai para o outro aparelho conectado.
+async function waSessaoParaEnvio(idEstab, telefone, slot) {
+    const preferido = (slot === undefined || slot === null)
+        ? await waSlotPreferido(idEstab, telefone)
+        : waNormalizarSlot(slot);
+    const s = waSessaoConectada(idEstab, preferido);
+    if (s) return s;
+    const outro = waSessaoConectada(idEstab, preferido === 1 ? 2 : 1);
+    if (outro) console.warn(`[WhatsApp ${idEstab}] Slot ${preferido} offline: enviando pelo slot ${outro.slot}.`);
+    return outro;
+}
+
+// slot opcional: sem ele, usa o último aparelho em que o cliente falou
+async function waEnviarTexto(idEstab, telefone, texto, slot) {
+    const s = await waSessaoParaEnvio(idEstab, telefone, slot);
     if (!s) return false;
     try {
         const jid = await waResolverJid(s.sock, telefone);
-        if (!jid) { console.warn(`[WhatsApp ${idEstab}] Número ${telefone} sem WhatsApp.`); return false; }
+        if (!jid) { console.warn(`[WhatsApp ${idEstab}/${s.slot}] Número ${telefone} sem WhatsApp.`); return false; }
         await s.sock.sendMessage(jid, { text: texto });
         return true;
     } catch (e) {
-        console.error(`[WhatsApp ${idEstab}] Falha ao enviar texto:`, e.message);
+        console.error(`[WhatsApp ${idEstab}/${s.slot}] Falha ao enviar texto:`, e.message);
         return false;
     }
 }
 
-async function waEnviarImagem(idEstab, telefone, buffer, legenda) {
-    const s = waSessaoConectada(idEstab);
+async function waEnviarImagem(idEstab, telefone, buffer, legenda, slot) {
+    const s = await waSessaoParaEnvio(idEstab, telefone, slot);
     if (!s) return false;
     try {
         const jid = await waResolverJid(s.sock, telefone);
@@ -8499,7 +8584,7 @@ async function waEnviarImagem(idEstab, telefone, buffer, legenda) {
         await s.sock.sendMessage(jid, { image: buffer, caption: legenda || undefined });
         return true;
     } catch (e) {
-        console.error(`[WhatsApp ${idEstab}] Falha ao enviar imagem:`, e.message);
+        console.error(`[WhatsApp ${idEstab}/${s.slot}] Falha ao enviar imagem:`, e.message);
         return false;
     }
 }
@@ -8531,10 +8616,10 @@ async function waConectar(sessao) {
 
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', (u) => {
-        waAoMudarConexao(sessao, sock, B, u).catch((e) => console.error(`[WhatsApp ${sessao.id}] connection.update:`, e.message));
+        waAoMudarConexao(sessao, sock, B, u).catch((e) => console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] connection.update:`, e.message));
     });
     sock.ev.on('messages.upsert', (ev) => {
-        waAoReceberMensagens(sessao, sock, B, ev).catch((e) => console.error(`[WhatsApp ${sessao.id}] messages.upsert:`, e.message));
+        waAoReceberMensagens(sessao, sock, B, ev).catch((e) => console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] messages.upsert:`, e.message));
     });
 }
 
@@ -8546,7 +8631,7 @@ function waAgendarReconexao(sessao, atrasoMs) {
         sessao.timer = null;
         if (sessao.encerrada || waEncerrandoServidor) return;
         waConectar(sessao).catch((e) => {
-            console.error(`[WhatsApp ${sessao.id}] Falha ao reconectar:`, e.message);
+            console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] Falha ao reconectar:`, e.message);
             sessao.tentativas += 1;
             waAgendarReconexao(sessao, Math.min(60000, 2000 * 2 ** Math.min(sessao.tentativas, 5)));
         });
@@ -8562,7 +8647,7 @@ async function waAoMudarConexao(sessao, sock, B, update) {
             sessao.qr = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
             sessao.status = 'AGUARDANDO_QR';
         } catch (e) {
-            console.error(`[WhatsApp ${sessao.id}] Falha ao gerar imagem do QR:`, e.message);
+            console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] Falha ao gerar imagem do QR:`, e.message);
         }
     }
 
@@ -8571,7 +8656,7 @@ async function waAoMudarConexao(sessao, sock, B, update) {
         sessao.qr = null;
         sessao.tentativas = 0;
         try { sessao.telefone = waSoDigitos(B.jidDecode(sock.user && sock.user.id)?.user) || null; } catch (e) { sessao.telefone = null; }
-        console.log(`✅ [WhatsApp ${sessao.id}] Conectado (${sessao.telefone || 'número desconhecido'}).`);
+        console.log(`✅ [WhatsApp ${sessao.id}/${sessao.slot}] Conectado (${sessao.telefone || 'número desconhecido'}).`);
         return;
     }
 
@@ -8582,14 +8667,14 @@ async function waAoMudarConexao(sessao, sock, B, update) {
 
         // Desconectou pelo celular ("Aparelhos conectados"): credenciais não valem mais
         if (codigo === DR.loggedOut) {
-            console.warn(`[WhatsApp ${sessao.id}] Sessão encerrada pelo celular. Limpando credenciais.`);
-            await waEncerrarSessao(sessao.id, { logout: false, limpar: true });
+            console.warn(`[WhatsApp ${sessao.id}/${sessao.slot}] Sessão encerrada pelo celular. Limpando credenciais.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: true, slot: sessao.slot });
             return;
         }
         // Outra instância (ex.: deploy do Render sobrepondo a antiga) assumiu a sessão: NÃO briga por ela
         if (codigo === DR.connectionReplaced) {
-            console.warn(`[WhatsApp ${sessao.id}] Sessão assumida por outra instância. Esta instância não reconecta.`);
-            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            console.warn(`[WhatsApp ${sessao.id}/${sessao.slot}] Sessão assumida por outra instância. Esta instância não reconecta.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false, slot: sessao.slot });
             return;
         }
 
@@ -8597,49 +8682,55 @@ async function waAoMudarConexao(sessao, sock, B, update) {
         const reinicioAposPareamento = codigo === DR.restartRequired;
         // Ainda não pareou (QR expirou/ninguém leu): para; a próxima consulta de status gera outro QR
         if (!pareado && !reinicioAposPareamento) {
-            console.log(`[WhatsApp ${sessao.id}] QR Code expirou sem pareamento.`);
-            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            console.log(`[WhatsApp ${sessao.id}/${sessao.slot}] QR Code expirou sem pareamento.`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false, slot: sessao.slot });
             return;
         }
 
         sessao.tentativas += 1;
         if (codigo === DR.badSession && sessao.tentativas > 8) {
-            console.error(`[WhatsApp ${sessao.id}] Sessão corrompida após várias tentativas. Parando (gere um novo QR).`);
-            await waEncerrarSessao(sessao.id, { logout: false, limpar: false });
+            console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] Sessão corrompida após várias tentativas. Parando (gere um novo QR).`);
+            await waEncerrarSessao(sessao.id, { logout: false, limpar: false, slot: sessao.slot });
             return;
         }
         const atraso = reinicioAposPareamento ? 500 : Math.min(60000, 2000 * 2 ** Math.min(sessao.tentativas, 5));
-        console.warn(`[WhatsApp ${sessao.id}] Conexão fechada (código ${codigo || '?'}). Reconectando em ${Math.round(atraso / 1000)}s...`);
+        console.warn(`[WhatsApp ${sessao.id}/${sessao.slot}] Conexão fechada (código ${codigo || '?'}). Reconectando em ${Math.round(atraso / 1000)}s...`);
         waAgendarReconexao(sessao, atraso);
     }
 }
 
-async function waIniciarSessao(idEstab) {
+async function waIniciarSessao(idEstab, slot) {
     idEstab = Number(idEstab);
-    const existente = waSessoes.get(idEstab);
+    slot = waNormalizarSlot(slot);
+    const chave = waChaveSessao(idEstab, slot);
+    const existente = waSessoes.get(chave);
     if (existente) return existente;
 
     // Registra ANTES de qualquer await: duas chamadas simultâneas nunca abrem dois sockets
     const sessao = {
-        id: idEstab, sock: null, state: null, status: 'CONECTANDO', qr: null, telefone: null,
+        id: idEstab, slot, chave, sock: null, state: null, status: 'CONECTANDO', qr: null, telefone: null,
         tentativas: 0, encerrada: false, timer: null, recemIniciada: true, esperarGravacoes: () => Promise.resolve()
     };
-    waSessoes.set(idEstab, sessao);
+    waSessoes.set(chave, sessao);
 
     try {
         await waTabelasProntas;
+        // Segurança: sem o índice (id_estabelecimento, slot, chave) o slot 2 corromperia as credenciais do slot 1
+        if (slot !== 1 && !waSlotsProntos) throw new Error('banco ainda não preparado para o 2º aparelho (migração multi-slot falhou)');
         await waConectar(sessao);
     } catch (e) {
-        console.error(`[WhatsApp ${idEstab}] Falha ao iniciar:`, e.message);
-        if (waSessoes.get(idEstab) === sessao) waSessoes.delete(idEstab);
+        console.error(`[WhatsApp ${idEstab}/${slot}] Falha ao iniciar:`, e.message);
+        if (waSessoes.get(chave) === sessao) waSessoes.delete(chave);
         throw e;
     }
     return sessao;
 }
 
-async function waEncerrarSessao(idEstab, { logout = false, limpar = true } = {}) {
+async function waEncerrarSessao(idEstab, { logout = false, limpar = true, slot } = {}) {
     idEstab = Number(idEstab);
-    const s = waSessoes.get(idEstab);
+    slot = waNormalizarSlot(slot);
+    const chave = waChaveSessao(idEstab, slot);
+    const s = waSessoes.get(chave);
     if (s) {
         s.encerrada = true;
         if (s.timer) { clearTimeout(s.timer); s.timer = null; }
@@ -8647,46 +8738,48 @@ async function waEncerrarSessao(idEstab, { logout = false, limpar = true } = {})
             if (logout) { try { await waComTimeout(s.sock.logout(), 6000, 'logout'); } catch (e) { /* já caiu */ } }
             try { s.sock.end(undefined); } catch (e) { /* ignora */ }
         }
-        waSessoes.delete(idEstab);
+        waSessoes.delete(chave);
         try { await s.esperarGravacoes(); } catch (e) { /* ignora */ }
     }
     if (limpar) {
-        await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ?', [idEstab]);
+        await executeQuery('DELETE FROM whatsapp_sessao WHERE id_estabelecimento = ? AND slot = ?', [idEstab, slot]);
     }
 }
 
-// Estado para a página do Cardápio Digital
-async function waObterStatus(idEstab) {
+// Estado para a página do Cardápio Digital (um cartão por aparelho)
+async function waObterStatus(idEstab, slot) {
     idEstab = Number(idEstab);
-    let s = waSessoes.get(idEstab);
+    slot = waNormalizarSlot(slot);
+    const chave = waChaveSessao(idEstab, slot);
+    let s = waSessoes.get(chave);
     let acabouDeIniciar = false;
     if (!s) {
-        s = await waIniciarSessao(idEstab);
+        s = await waIniciarSessao(idEstab, slot);
         acabouDeIniciar = true;
     }
 
     // Recém iniciada: espera o Baileys devolver o primeiro QR (até ~10s) para a página já receber a imagem
     if (acabouDeIniciar) {
-        for (let i = 0; i < 20 && waSessoes.get(idEstab) === s && s.status === 'CONECTANDO' && !s.qr; i++) {
+        for (let i = 0; i < 20 && waSessoes.get(chave) === s && s.status === 'CONECTANDO' && !s.qr; i++) {
             await waEsperar(500);
         }
     }
 
-    if (s.status === 'CONECTADO') return { status: 'CONECTADO', telefone: s.telefone };
-    if (s.status === 'AGUARDANDO_QR' && s.qr) return { status: 'AGUARDANDO_QR', qr_base64: s.qr };
-    return { status: 'DESCONECTADO', gerando_qr: waSessoes.get(idEstab) === s };
+    if (s.status === 'CONECTADO') return { status: 'CONECTADO', slot, telefone: s.telefone };
+    if (s.status === 'AGUARDANDO_QR' && s.qr) return { status: 'AGUARDANDO_QR', slot, qr_base64: s.qr };
+    return { status: 'DESCONECTADO', slot, gerando_qr: waSessoes.get(chave) === s };
 }
 
-// Sobe sozinho as sessões que já estavam pareadas (deploy / restart do Render)
+// Sobe sozinho as sessões que já estavam pareadas (deploy / restart do Render): todos os pares (loja, slot)
 async function waIniciarSessoesSalvas() {
     try {
         await waTabelasProntas;
         const rows = await executeQuery(
-            `SELECT DISTINCT id_estabelecimento FROM whatsapp_sessao WHERE chave = 'creds' AND valor LIKE '%"me":{%'`
+            `SELECT DISTINCT id_estabelecimento, slot FROM whatsapp_sessao WHERE chave = 'creds' AND valor LIKE '%"me":{%'`
         );
         if (rows.length) console.log(`[WhatsApp] Restaurando ${rows.length} sessão(ões) salva(s) no banco...`);
         for (const r of rows) {
-            waIniciarSessao(r.id_estabelecimento).catch((e) => console.error(`[WhatsApp ${r.id_estabelecimento}] Não restaurou:`, e.message));
+            waIniciarSessao(r.id_estabelecimento, r.slot).catch((e) => console.error(`[WhatsApp ${r.id_estabelecimento}/${r.slot}] Não restaurou:`, e.message));
             await waEsperar(1500);
         }
     } catch (e) {
@@ -8739,7 +8832,7 @@ async function waAoReceberMensagens(sessao, sock, B, { messages, type }) {
         try {
             await waTratarMensagem(sessao, sock, B, msg);
         } catch (e) {
-            console.error(`[WhatsApp ${sessao.id}] Erro ao tratar mensagem:`, e.message);
+            console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] Erro ao tratar mensagem:`, e.message);
         }
     }
 }
@@ -8757,19 +8850,20 @@ async function waTratarMensagem(sessao, sock, B, msg) {
 
     const telefone = await waTelefoneDaMensagem(sock, key);
     if (!telefone || !waTelefoneValido(telefone)) {
-        console.warn(`[WhatsApp ${sessao.id}] Mensagem de ${jid} sem telefone identificável (LID sem mapeamento). Ignorada.`);
+        console.warn(`[WhatsApp ${sessao.id}/${sessao.slot}] Mensagem de ${jid} sem telefone identificável (LID sem mapeamento). Ignorada.`);
         return;
     }
     const nome = String(msg.pushName || '').trim().slice(0, 120);
 
     // 1) Contato recente (alimenta a lista de 1 clique do PDV)
     await executeQuery(
-        `INSERT INTO whatsapp_contato_recente (id_estabelecimento, telefone, nome_whatsapp, ultima_mensagem_em)
-         VALUES (?, ?, ?, NOW())
+        `INSERT INTO whatsapp_contato_recente (id_estabelecimento, telefone, nome_whatsapp, ultima_mensagem_em, ultimo_slot)
+         VALUES (?, ?, ?, NOW(), ?)
          ON DUPLICATE KEY UPDATE
             nome_whatsapp = COALESCE(NULLIF(VALUES(nome_whatsapp), ''), nome_whatsapp),
-            ultima_mensagem_em = NOW()`,
-        [sessao.id, telefone.slice(0, 25), nome || null]
+            ultima_mensagem_em = NOW(),
+            ultimo_slot = VALUES(ultimo_slot)`,
+        [sessao.id, telefone.slice(0, 25), nome || null, sessao.slot]
     );
 
     // Comprovante (imagem/PDF) de cliente com Pix pendente hoje: só sinaliza, não aprova
@@ -9269,6 +9363,11 @@ async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
         const telefone = waNormalizarTelefone(p.fone_cliente);
         if (!waTelefoneValido(telefone)) return { enviado: false, motivo: 'telefone_invalido' };
 
+        // Mesmo aparelho em que o cliente falou por último (fallback: slot do pedido / outro aparelho conectado)
+        const slot = await waSlotPreferido(idEstab, telefone, p.slot_whatsapp);
+        executeQuery('UPDATE pedido SET slot_whatsapp = ? WHERE id_pedido = ? AND id_estabelecimento = ?', [slot, idPedido, idEstab])
+            .catch((e) => console.warn(`[WhatsApp ${idEstab}] Não gravou slot_whatsapp do pedido #${idPedido}:`, e.message));
+
         const itens = await executeQuery(
             `SELECT i.qtd, o.nome AS nome_produto, i.observacao
                FROM pedido_item i
@@ -9302,7 +9401,7 @@ async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
         }
 
         const resumo = waMontarResumoPedido(p, itens, { nome: p.nome_estab }, { pixOnline: !!pix });
-        const okResumo = await waEnviarTexto(idEstab, telefone, resumo);
+        const okResumo = await waEnviarTexto(idEstab, telefone, resumo, slot);
         if (!okResumo) return { enviado: false, motivo: 'falha_no_envio' };
 
         if (pix) {
@@ -9314,14 +9413,14 @@ async function waEnviarPedidoPdv(idEstab, idPedido, { gerarPix = false } = {}) {
                     : await QRCode.toBuffer(pix.mp_qr_code, { width: 480, margin: 2 });
             } catch (e) { imagem = null; }
             if (imagem) {
-                await waEnviarImagem(idEstab, telefone, imagem, `QR Code Pix — ${formatarBRL(p.vl_total)}\nOu copie o código na próxima mensagem 👇`);
+                await waEnviarImagem(idEstab, telefone, imagem, `QR Code Pix — ${formatarBRL(p.vl_total)}\nOu copie o código na próxima mensagem 👇`, slot);
                 await waEsperar(1000);
             }
             // Código em mensagem SEPARADA e sozinha: o cliente toca e copia
-            await waEnviarTexto(idEstab, telefone, String(pix.mp_qr_code));
+            await waEnviarTexto(idEstab, telefone, String(pix.mp_qr_code), slot);
         } else if (querPixOnline) {
             await waEsperar(800);
-            await waEnviarTexto(idEstab, telefone, 'Não consegui gerar o QR Code do Pix agora. Nossa atendente já te passa os dados para pagamento. 🙏');
+            await waEnviarTexto(idEstab, telefone, 'Não consegui gerar o QR Code do Pix agora. Nossa atendente já te passa os dados para pagamento. 🙏', slot);
         }
 
         return { enviado: true, pix: !!pix };
@@ -9341,12 +9440,13 @@ const RASTREIO_URL_BASE = String(process.env.RASTREIO_URL_BASE || 'https://carda
 async function waEnviarRastreioAposConfirmar(idPedido) {
     try {
         const [p] = await executeQuery(
-            'SELECT id_estabelecimento, fone_cliente, status, vl_entrega, local_consumo FROM pedido WHERE id_pedido = ?', [idPedido]);
+            'SELECT id_estabelecimento, fone_cliente, status, vl_entrega, local_consumo, slot_whatsapp FROM pedido WHERE id_pedido = ?', [idPedido]);
         if (!p || p.status !== 'E' || !pedidoTemEntrega(p.vl_entrega, p.local_consumo)) return;
         const telefone = waNormalizarTelefone(p.fone_cliente);
         if (!waTelefoneValido(telefone) || !waSessaoConectada(p.id_estabelecimento)) return;
+        const slot = await waSlotPreferido(p.id_estabelecimento, telefone, p.slot_whatsapp);
         await waEnviarTexto(p.id_estabelecimento, telefone,
-            `📍 Acompanhe seu pedido #${idPedido} ao vivo no mapa:\n${avalLink(idPedido)}`);
+            `📍 Acompanhe seu pedido #${idPedido} ao vivo no mapa:\n${avalLink(idPedido)}`, slot);
     } catch (e) {
         console.error(`[Rastreio] Falha ao enviar link do pedido #${idPedido}:`, e.message);
     }
@@ -9358,7 +9458,7 @@ async function waNotificarStatus(idEstab, idPedido, status) {
         if (!waSessaoConectada(idEstab)) return;
 
         const rows = await executeQuery(
-            `SELECT p.id_pedido, p.nome_cliente, p.fone_cliente, p.local_consumo, p.vl_entrega, p.rota,
+            `SELECT p.id_pedido, p.nome_cliente, p.fone_cliente, p.local_consumo, p.vl_entrega, p.rota, p.slot_whatsapp,
                     (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario
                       WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
                     e.nome AS nome_estab
@@ -9401,7 +9501,8 @@ async function waNotificarStatus(idEstab, idPedido, status) {
             if (status === 'E') texto += '\n\nAssim que confirmar, mandamos o link pra acompanhar o motoboy.';
         }
 
-        await waEnviarTexto(idEstab, telefone, texto);
+        const slot = await waSlotPreferido(idEstab, telefone, p.slot_whatsapp);
+        await waEnviarTexto(idEstab, telefone, texto, slot);
     } catch (e) {
         console.error(`[WhatsApp ${idEstab}] Falha ao avisar status do pedido #${idPedido}:`, e.message);
     }
@@ -9435,27 +9536,34 @@ async function waGuardaPareamento(req, res, next) {
     }
 }
 
-app.get('/whatsapp/publico/:slug/status', waGuardaPareamento, async (req, res) => {
+// ?slot=1 (padrão) ou ?slot=2: cada cartão do painel conecta/consulta o seu aparelho sem mexer no outro
+app.get(['/whatsapp/publico/:slug/status', '/whatsapp/publico/:slug/conectar'], waGuardaPareamento, async (req, res) => {
+    const slot = waLerSlot(req);
+    if (slot === null) return res.status(400).json({ error: 'Slot inválido. Use 1 ou 2.' });
     try {
-        return res.json(await waObterStatus(req.waIdEstab));
+        return res.json(await waObterStatus(req.waIdEstab, slot));
     } catch (e) {
-        console.error('[WhatsApp] Erro no status:', e.message);
+        console.error(`[WhatsApp] Erro no status (slot ${slot}):`, e.message);
         return res.status(500).json({ status: 'DESCONECTADO', error: 'Não foi possível iniciar a conexão com o WhatsApp.' });
     }
 });
 
 app.post('/whatsapp/publico/:slug/desconectar', waGuardaPareamento, async (req, res) => {
+    const slot = waLerSlot(req);
+    if (slot === null) return res.status(400).json({ error: 'Slot inválido. Use 1 ou 2.' });
     try {
-        await waEncerrarSessao(req.waIdEstab, { logout: true, limpar: true });
-        return res.json({ status: 'DESCONECTADO', message: 'WhatsApp desconectado. Gere um novo QR Code para reconectar.' });
+        await waEncerrarSessao(req.waIdEstab, { logout: true, limpar: true, slot });
+        return res.json({ status: 'DESCONECTADO', slot, message: 'WhatsApp desconectado. Gere um novo QR Code para reconectar.' });
     } catch (e) {
-        console.error('[WhatsApp] Erro ao desconectar:', e.message);
+        console.error(`[WhatsApp] Erro ao desconectar (slot ${slot}):`, e.message);
         return res.status(500).json({ error: 'Erro ao desconectar o WhatsApp.' });
     }
 });
 
 // PDV Delphi: últimos 15 contatos que mandaram mensagem (escolha em 1 clique na Sacola)
-app.get('/whatsapp/contatos-recentes', token.ValidateJWT, async (req, res) => {
+// Lista UNIFICADA: contatos dos dois aparelhos juntos, do mais recente para o mais antigo
+// (o PDV não precisa saber de slot). '/whatsapp/contatos' é um apelido da mesma rota.
+app.get(['/whatsapp/contatos-recentes', '/whatsapp/contatos'], token.ValidateJWT, async (req, res) => {
     try {
         await waTabelasProntas;
         const idEstab = Number(req.id_estabelecimento);
