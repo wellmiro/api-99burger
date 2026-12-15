@@ -7324,7 +7324,7 @@ app.get('/motoboy/integracoes/mercadopago/conectar', token.ValidateJWT, async (r
             valores
         );
 
-        const url = 'https://auth.mercadopago.com/authorization?' + new URLSearchParams({
+        const url = 'https://auth.mercadopago.com.br/authorization?' + new URLSearchParams({
             client_id: String(process.env.MP_CLIENT_ID),
             response_type: 'code',
             platform_id: 'mp',
