@@ -6174,6 +6174,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
     let idRepasse = null;
     let qtdPedidos = 0;
     let chave = null;
+    let mpTokenMotoboy = '';  // conta Mercado Pago do motoboy (OAuth) - obrigatória no modo cobrança
     let valorBruto = 0;      // soma integral de vl_entrega dos pedidos elegíveis
     let valorDesconto = 0;   // desconto percentual sobre o valorBruto
     let valorLiquido = 0;    // valorBruto - valorDesconto (valor enviado no Pix)
@@ -6189,7 +6190,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
 
         const mot = await queryConn(
             conn,
-            'SELECT id_motorista, chave_pix FROM motorista WHERE id_motorista = ? AND id_estabelecimento = ? LIMIT 1',
+            'SELECT id_motorista, chave_pix, mp_access_token FROM motorista WHERE id_motorista = ? AND id_estabelecimento = ? LIMIT 1',
             [idMotorista, estab.id_estabelecimento]
         );
         if (!mot.length) {
@@ -6197,6 +6198,7 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
             return { id_motorista: idMotorista, status: 'IGNORADO', motivo: 'motorista_nao_pertence_a_loja' };
         }
         chave = String(mot[0].chave_pix || '').trim();
+        mpTokenMotoboy = String(mot[0].mp_access_token || '').trim();
 
         // Trava as linhas elegíveis: outra execução simultânea espera e depois não enxerga mais esses pedidos
         const pedidos = await queryConn(
@@ -6261,8 +6263,22 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
         liberar();
     }
 
+    // MODO COBRANÇA: o motoboy precisa ter conectado a conta Mercado Pago (o Pix cai direto nela, com split).
+    // Sem conta conectada: não cobra ninguém e devolve os pedidos para quando ele conectar.
+    if (modoRepasse() === 'cobranca' && !mpTokenMotoboy) {
+        const msgSemConta = 'Motoboy sem conta Mercado Pago conectada. Peça para ele conectar em Integrações.';
+        try {
+            await garantirEstruturaCobrancaRepasse(); // garante que a coluna status aceita SEM_CONTA_MP
+            await marcarRepasseFalha(idRepasse, 'SEM_CONTA_MP', msgSemConta, true);
+        } catch (e) {
+            console.error(`[RepasseMotoboy] Falha ao gravar SEM_CONTA_MP do repasse ${idRepasse}:`, e.message);
+        }
+        console.warn(`[RepasseMotoboy] Motorista ${idMotorista} sem conta Mercado Pago conectada (R$ ${valorBruto.toFixed(2)} pendentes)`);
+        return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'SEM_CONTA_MP', erro: msgSemConta, pedidos_liberados: true };
+    }
+
     // Sem chave Pix: não chama a API, devolve os pedidos para quando a chave for cadastrada
-    if (!chave) {
+    if (modoRepasse() !== 'cobranca' && !chave) {
         await marcarRepasseFalha(idRepasse, 'SEM_CHAVE_PIX', 'Motoboy sem chave Pix cadastrada.', true);
         console.warn(`[RepasseMotoboy] Motorista ${idMotorista} sem chave Pix (R$ ${valorLiquido.toFixed(2)} pendentes)`);
         return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'SEM_CHAVE_PIX' };
@@ -6272,16 +6288,6 @@ async function repassarParaMotoboy(estab, idMotorista, dataCorte) {
     // motoboy + comissão). O repasse fica PENDENTE_PAGAMENTO até o webhook confirmar o pagamento (ver bloco "PAGAMENTO DO
     // REPASSE 100% AUTOMÁTICO"). Os pedidos continuam vinculados ao repasse (id_repasse_motoboy): não são cobrados de novo.
     if (modoRepasse() === 'cobranca') {
-        // A chave precisa ser aceita pelo Payouts ANTES de cobrar o lojista (senão ele pagaria e o envio nunca sairia)
-        if (!classificarChavePix(chave)) {
-            const msg = 'Chave Pix do motoboy em formato não suportado pelo Mercado Pago (use CPF, CNPJ, e-mail ou telefone).';
-            try { await marcarRepasseFalha(idRepasse, 'ERRO', msg, true); } catch (e2) {
-                console.error(`[RepasseMotoboy] Falha ao gravar erro do repasse ${idRepasse}:`, e2.message);
-            }
-            console.warn(`[RepasseMotoboy] Repasse ${idRepasse} (motorista ${idMotorista}): ${msg}`);
-            return { id_motorista: idMotorista, id_repasse: idRepasse, valor_bruto: valorBruto, valor_desconto: valorDesconto, valor_liquido: valorLiquido, status: 'ERRO', erro: msg, pedidos_liberados: true };
-        }
-
         try {
             await executeQuery(
                 `UPDATE motoboy_repasse SET status = 'PENDENTE_PAGAMENTO', erro_mensagem = NULL WHERE id_repasse = ?`,
@@ -6472,7 +6478,7 @@ async function processarRepassesMotoboy({ idEstabelecimento = null, forcar = fal
                 }
 
                 const r = await repassarParaMotoboy(lojaPagadora, g.id_motorista, dataCorte);
-                if (['ERRO', 'SEM_CHAVE_PIX'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
+                if (['ERRO', 'SEM_CHAVE_PIX', 'SEM_CONTA_MP'].includes(r.status)) repasseMotoboyUltimaFalha.set(chaveFalha, Date.now());
                 else repasseMotoboyUltimaFalha.delete(chaveFalha);
                 rLoja.repasses.push(r);
                 console.log(`${tag}: motorista ${g.id_motorista} -> ${r.status}${r.erro ? ' (' + r.erro + ')' : ''}`);
@@ -6535,6 +6541,13 @@ app.post('/motoboys/processar-repasses', token.ValidateJWT, async (req, res) => 
 // ===================================================================================
 // PAGAMENTO DO REPASSE 100% AUTOMÁTICO (cobrança Pix do Mercado Pago + webhook)
 //
+// >>> SPLIT DIRETO (atual): a cobrança Pix é criada com o mp_access_token (OAuth) do PRÓPRIO MOTOBOY, com
+//     application_fee = 1% do valor_bruto (cai na conta MP_ACCESS_TOKEN da plataforma). O Mercado Pago ainda desconta
+//     a tarifa dele (~0,99%) do recebedor, fechando os ~2% de desconto do repasse. O dinheiro cai direto na conta MP
+//     do motoboy, então o webhook (approved) marca o repasse como PAGO sem Payouts (mp_split = 1).
+//     Motoboy sem conta conectada => status SEM_CONTA_MP. Repasses antigos (mp_split = 0) seguem o fluxo legado abaixo.
+//     Variável opcional: REPASSE_MOTOBOY_APPLICATION_FEE_PERCENT=1
+//
 // Fluxo (REPASSE_MOTOBOY_MODO=cobranca, padrão). NÃO existe mais baixa manual.
 //   1) O fechamento cria o repasse (motoboy_repasse) e uma cobrança Pix OFICIAL no Mercado Pago, na conta da
 //      plataforma (MP_ACCESS_TOKEN), no valor_bruto = líquido do motoboy + comissão (valor_desconto, 2%).
@@ -6577,7 +6590,8 @@ async function garantirEstruturaCobrancaRepasse() {
         ['mp_expira_ms', 'BIGINT NULL DEFAULT NULL'],           // validade da cobrança (epoch ms)
         ['mp_payment_id', 'VARCHAR(40) NULL DEFAULT NULL'],     // COMPROVANTE: só é gravado quando o MP confirma "approved"
         ['pix_confirmado_em', 'DATETIME NULL DEFAULT NULL'],
-        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL']    // trava do envio ao motoboy
+        ['payout_iniciado_em', 'DATETIME NULL DEFAULT NULL'],   // trava do envio ao motoboy
+        ['mp_split', 'TINYINT(1) NOT NULL DEFAULT 0']           // 1 = cobrança criada direto na conta MP do motoboy (application_fee); 0 = legado (conta da plataforma + Payouts)
     ];
     for (const [nome, def] of novas) {
         if (!mapa.has(nome)) {
@@ -6591,7 +6605,7 @@ async function garantirEstruturaCobrancaRepasse() {
     if (st) {
         const tipo = String(st.Type || '');
         const varchar = tipo.match(/^varchar\((\d+)\)/i);
-        const precisa = (/^enum\(/i.test(tipo) && !/PAGAMENTO_CONFIRMADO/i.test(tipo)) || (varchar && Number(varchar[1]) < 24);
+        const precisa = (/^enum\(/i.test(tipo) && (!/PAGAMENTO_CONFIRMADO/i.test(tipo) || !/SEM_CONTA_MP/i.test(tipo))) || (varchar && Number(varchar[1]) < 24);
         if (precisa) {
             const nulo = String(st.Null).toUpperCase() === 'YES' ? 'NULL' : 'NOT NULL';
             const padrao = st.Default != null ? ` DEFAULT '${String(st.Default).replace(/'/g, "''")}'` : '';
@@ -6614,12 +6628,86 @@ async function garantirEstruturaCobrancaRepasse() {
     estruturaCobrancaRepasseOk = true;
 }
 
-async function consultarPagamentoRepasseMP(mpPaymentId) {
-    const r = await axios.get(
-        `https://api.mercadopago.com/v1/payments/${encodeURIComponent(mpPaymentId)}`,
-        { headers: { Authorization: `Bearer ${tokenPlataformaRepasse()}` }, timeout: 20000 }
-    );
-    return r.data || {};
+// ---- Conta Mercado Pago do MOTOBOY (OAuth) ----
+async function obterTokenMPMotoboy(idMotorista) {
+    if (!idMotorista) return '';
+    const rows = await executeQuery('SELECT mp_access_token FROM motorista WHERE id_motorista = ? LIMIT 1', [idMotorista]);
+    return String((rows[0] && rows[0].mp_access_token) || '').trim();
+}
+
+// Renova o access_token OAuth do motoboy (mp_refresh_token + MP_CLIENT_ID/MP_CLIENT_SECRET).
+async function renovarTokenMPMotoboy(idMotorista) {
+    try {
+        if (!process.env.MP_CLIENT_ID || !process.env.MP_CLIENT_SECRET) return null;
+        const rows = await executeQuery('SELECT mp_refresh_token FROM motorista WHERE id_motorista = ? LIMIT 1', [idMotorista]);
+        const refresh = rows[0] && rows[0].mp_refresh_token;
+        if (!refresh) return null;
+        const r = await axios.post('https://api.mercadopago.com/oauth/token', {
+            client_id: process.env.MP_CLIENT_ID,
+            client_secret: process.env.MP_CLIENT_SECRET,
+            grant_type: 'refresh_token',
+            refresh_token: refresh
+        }, { headers: { 'Content-Type': 'application/json' }, timeout: 20000 });
+        const novo = r.data && r.data.access_token;
+        if (!novo) return null;
+        await executeQuery(
+            'UPDATE motorista SET mp_access_token = ?, mp_refresh_token = ? WHERE id_motorista = ?',
+            [novo, r.data.refresh_token || refresh, idMotorista]
+        );
+        console.log(`[RepasseMotoboy] Token MP do motoboy ${idMotorista} renovado.`);
+        return novo;
+    } catch (e) {
+        console.error(`[RepasseMotoboy] Falha ao renovar token MP do motoboy ${idMotorista}:`, e.response ? JSON.stringify(e.response.data) : e.message);
+        return null;
+    }
+}
+
+// Consulta o pagamento no MP. Tenta o token do motoboy (cobranças novas) e, se não achar, o da plataforma (cobranças antigas).
+async function consultarPagamentoRepasseMP(mpPaymentId, idMotorista) {
+    const url = `https://api.mercadopago.com/v1/payments/${encodeURIComponent(mpPaymentId)}`;
+    const tentativas = [];
+    const tm = await obterTokenMPMotoboy(idMotorista);
+    if (tm) tentativas.push({ tipo: 'motoboy', t: tm });
+    const tp = String(process.env.MP_ACCESS_TOKEN || '').trim();
+    if (tp) tentativas.push({ tipo: 'plataforma', t: tp });
+    if (!tentativas.length) tokenPlataformaRepasse(); // lança o erro de configuração
+
+    let ultimoErro = null;
+    for (const tent of tentativas) {
+        try {
+            const r = await axios.get(url, { headers: { Authorization: `Bearer ${tent.t}` }, timeout: 20000 });
+            return r.data || {};
+        } catch (e) {
+            if (e.response && e.response.status === 401 && tent.tipo === 'motoboy') {
+                const novo = await renovarTokenMPMotoboy(idMotorista);
+                if (novo) {
+                    try {
+                        const r2 = await axios.get(url, { headers: { Authorization: `Bearer ${novo}` }, timeout: 20000 });
+                        return r2.data || {};
+                    } catch (e2) { ultimoErro = e2; continue; }
+                }
+            }
+            if (e.response && [401, 403, 404].includes(e.response.status)) { ultimoErro = e; continue; }
+            throw e;
+        }
+    }
+    throw ultimoErro || new Error('Não foi possível consultar o pagamento no Mercado Pago.');
+}
+
+// Cancela a cobrança antiga (vencida). Tenta a conta do motoboy e a da plataforma; falhar aqui não é problema.
+async function cancelarPagamentoRepasseMP(mpPaymentId, idMotorista) {
+    const tokens = [];
+    try { const tm = await obterTokenMPMotoboy(idMotorista); if (tm) tokens.push(tm); } catch (_) { /* segue */ }
+    const tp = String(process.env.MP_ACCESS_TOKEN || '').trim();
+    if (tp) tokens.push(tp);
+    for (const tk of tokens) {
+        try {
+            await axios.put(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(mpPaymentId)}`,
+                { status: 'cancelled' },
+                { headers: { Authorization: `Bearer ${tk}` }, timeout: 15000 });
+            return;
+        } catch (_) { /* tenta o próximo / já vencida */ }
+    }
 }
 
 // Cria a cobrança Pix do repasse (valor_bruto = líquido do motoboy + comissão). seq = geração (chave de idempotência).
@@ -6636,21 +6724,44 @@ async function criarCobrancaPixRepasse(rep, seq) {
         payer: { email: emailPagador, first_name: 'Repasse', last_name: 'Motoboy' },
         date_of_expiration: dataExpiracaoPix(REPASSE_MOTOBOY_PIX_EXPIRA_MIN)
     };
-    if (process.env.API_PUBLIC_URL) {
-        body.notification_url = `${process.env.API_PUBLIC_URL.replace(/\/$/, '')}/pix/webhook`;
+    if (urlPublicaDaApi()) {
+        body.notification_url = `${urlPublicaDaApi()}/pix/webhook`;
     } else {
         console.warn('[RepasseMotoboy] API_PUBLIC_URL não definida: a cobrança sai sem webhook (a confirmação depende da conferência periódica).');
     }
     const expiraMs = Date.now() + REPASSE_MOTOBOY_PIX_EXPIRA_MIN * 60 * 1000;
 
-    const r = await axios.post('https://api.mercadopago.com/v1/payments', body, {
+    // SPLIT DIRETO: a cobrança é criada na conta Mercado Pago do MOTOBOY; o application_fee (1% do valor_bruto)
+    // cai na conta da plataforma (dona do app OAuth) e o MP desconta a tarifa dele (~0,99%) do recebedor.
+    let tokenMotoboy = await obterTokenMPMotoboy(rep.id_motorista);
+    if (!tokenMotoboy) {
+        throw Object.assign(new Error('Motoboy sem conta Mercado Pago conectada (SEM_CONTA_MP).'), { definitivo: true });
+    }
+    const pctFee = Number(process.env.REPASSE_MOTOBOY_APPLICATION_FEE_PERCENT);
+    const percentualFee = Number.isFinite(pctFee) && pctFee >= 0 && pctFee < 100 ? pctFee : 1;
+    const applicationFee = Number((valor * (percentualFee / 100)).toFixed(2));
+    if (applicationFee > 0 && applicationFee < valor) body.application_fee = applicationFee;
+
+    const postar = (tk) => axios.post('https://api.mercadopago.com/v1/payments', body, {
         timeout: 20000,
         headers: {
-            'Authorization': `Bearer ${tokenPlataformaRepasse()}`,
+            'Authorization': `Bearer ${tk}`,
             'Content-Type': 'application/json',
             'X-Idempotency-Key': `repasse_cobranca_${rep.id_repasse}_${seq}`
         }
     });
+    let r;
+    try {
+        r = await postar(tokenMotoboy);
+    } catch (e) {
+        if (e.response && e.response.status === 401) {
+            const novo = await renovarTokenMPMotoboy(rep.id_motorista);
+            if (!novo) throw e;
+            r = await postar(novo);
+        } else {
+            throw e;
+        }
+    }
     const td = r.data && r.data.point_of_interaction && r.data.point_of_interaction.transaction_data;
     if (!r.data || !r.data.id || !td || !td.qr_code) throw new Error('O Mercado Pago não devolveu o QR Code do Pix.');
     return { id: String(r.data.id), qr: td.qr_code, expiraMs };
@@ -6661,7 +6772,7 @@ async function criarCobrancaPixRepasse(rep, seq) {
 async function garantirCobrancaPixRepasse(idRepasse) {
     await garantirEstruturaCobrancaRepasse();
     const rows = await executeQuery(
-        `SELECT id_repasse, status, valor_bruto, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
+        `SELECT id_repasse, id_motorista, status, valor_bruto, mp_cobranca_id, mp_cobranca_seq, mp_qr_code, mp_expira_ms
            FROM motoboy_repasse WHERE id_repasse = ?`,
         [idRepasse]
     );
@@ -6682,11 +6793,7 @@ async function garantirCobrancaPixRepasse(idRepasse) {
             // sem como conferir: NÃO cria outra cobrança (o lojista poderia pagar duas vezes)
             throw new Error(`Não foi possível conferir a cobrança anterior no Mercado Pago: ${e.message}`);
         }
-        try {
-            await axios.put(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(rep.mp_cobranca_id)}`,
-                { status: 'cancelled' },
-                { headers: { Authorization: `Bearer ${tokenPlataformaRepasse()}` }, timeout: 15000 });
-        } catch (_) { /* já vencida/cancelada: tudo bem */ }
+        await cancelarPagamentoRepasseMP(rep.mp_cobranca_id, rep.id_motorista); // já vencida/cancelada: tudo bem
     }
 
     // Trava de criação: só um processo avança a geração
@@ -6714,7 +6821,7 @@ async function garantirCobrancaPixRepasse(idRepasse) {
     }
 
     await executeQuery(
-        `UPDATE motoboy_repasse SET mp_cobranca_id = ?, mp_qr_code = ?, mp_expira_ms = ?, erro_mensagem = NULL
+        `UPDATE motoboy_repasse SET mp_cobranca_id = ?, mp_qr_code = ?, mp_expira_ms = ?, mp_split = 1, erro_mensagem = NULL
           WHERE id_repasse = ? AND status = 'PENDENTE_PAGAMENTO'`,
         [cob.id, cob.qr, cob.expiraMs, idRepasse]
     );
@@ -6740,6 +6847,22 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
         return { confirmado: false, statusMP, divergente: true };
     }
 
+    // SPLIT DIRETO (mp_split = 1): o dinheiro já caiu na conta MP do motoboy (a comissão saiu no application_fee).
+    // Fecha o repasse como PAGO na hora, sem Payouts.
+    if (Number(rep.mp_split) === 1) {
+        const rp = await executeQuery(
+            `UPDATE motoboy_repasse
+                SET status = 'PAGO', mp_payment_id = ?, pix_confirmado_em = NOW(), pago_em = NOW(), erro_mensagem = NULL
+              WHERE id_repasse = ? AND status = 'PENDENTE_PAGAMENTO'`,
+            [String(pag.id), rep.id_repasse]
+        );
+        if (rp.affectedRows) {
+            console.log(`[RepasseMotoboy] PAGO (split direto): repasse ${rep.id_repasse} | mp_payment_id ${pag.id} | R$ ${Number(pag.transaction_amount).toFixed(2)} direto na conta MP do motoboy`);
+        }
+        return { confirmado: true, statusMP };
+    }
+
+    // Legado (mp_split = 0): cobrança na conta da plataforma; confirma e depois envia o líquido via Payouts.
     const r = await executeQuery(
         `UPDATE motoboy_repasse
             SET status = 'PAGAMENTO_CONFIRMADO', mp_payment_id = ?, pix_confirmado_em = NOW(), erro_mensagem = NULL
@@ -6757,7 +6880,7 @@ async function aplicarPagamentoAoRepasse(rep, pag) {
 // Confere no Mercado Pago a cobrança de um repasse e, se aprovada, confirma.
 async function conferirCobrancaRepasse(idRepasse) {
     const rows = await executeQuery(
-        'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
+        'SELECT id_repasse, id_motorista, status, valor_bruto, mp_cobranca_id, mp_split FROM motoboy_repasse WHERE id_repasse = ?', [idRepasse]
     );
     if (!rows.length) return { encontrado: false, confirmado: false };
     const rep = rows[0];
@@ -6765,7 +6888,7 @@ async function conferirCobrancaRepasse(idRepasse) {
     if (st !== 'PENDENTE_PAGAMENTO' || !rep.mp_cobranca_id) {
         return { encontrado: true, confirmado: st === 'PAGAMENTO_CONFIRMADO' || st === 'PAGO', status: st };
     }
-    const pag = await consultarPagamentoRepasseMP(rep.mp_cobranca_id);
+    const pag = await consultarPagamentoRepasseMP(rep.mp_cobranca_id, rep.id_motorista);
     const r = await aplicarPagamentoAoRepasse(rep, pag);
     return { encontrado: true, ...r };
 }
@@ -6776,7 +6899,7 @@ async function tratarWebhookRepasseMotoboy(mpPaymentId) {
     try {
         await garantirEstruturaCobrancaRepasse();
         rows = await executeQuery(
-            'SELECT id_repasse, status, valor_bruto, mp_cobranca_id FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
+            'SELECT id_repasse, id_motorista, status, valor_bruto, mp_cobranca_id, mp_split FROM motoboy_repasse WHERE mp_cobranca_id = ? OR mp_payment_id = ? LIMIT 1',
             [mpPaymentId, mpPaymentId]
         );
     } catch (e) {
@@ -6786,7 +6909,7 @@ async function tratarWebhookRepasseMotoboy(mpPaymentId) {
     }
     if (!rows.length) return { tratado: false };
 
-    const pag = await consultarPagamentoRepasseMP(mpPaymentId); // erro => 500 => o MP reenvia
+    const pag = await consultarPagamentoRepasseMP(mpPaymentId, rows[0].id_motorista); // erro => 500 => o MP reenvia
     await aplicarPagamentoAoRepasse(rows[0], pag);
     return { tratado: true };
 }
@@ -7070,6 +7193,175 @@ app.get('/motoboys/repasses-pagos', token.ValidateJWT, async (req, res) => {
     }
 });
 
+// ===================================================================================
+// INTEGRAÇÃO MERCADO PAGO DO MOTOBOY (OAuth) - o repasse cai direto na conta MP dele, com split (application_fee)
+//   GET    /motoboy/integracoes/mercadopago/status    (JWT) -> { conectado, mp_user_id, mp_conectado_em }
+//   GET    /motoboy/integracoes/mercadopago/conectar  (JWT) -> { url } (OAuth do MP; state = mb_<id_motorista>_<aleatório>)
+//   GET    /integracoes/mercadopago/callback          (público, chamado pelo MP) -> grava os tokens e redireciona
+//   DELETE /motoboy/integracoes/mercadopago           (JWT) -> limpa os campos mp_*
+// Variáveis: MP_CLIENT_ID, MP_CLIENT_SECRET (app OAuth da plataforma), MP_OAUTH_REDIRECT_URI (opcional; padrão
+//   <URL pública da API>/integracoes/mercadopago/callback - precisa estar cadastrada no app do MP),
+//   MOTOBOY_PORTAL_URL (base do portal do motoboy para o redirect final /motoboy-integracoes?mp=ok).
+// ===================================================================================
+let tabelaOAuthStateOk = false;
+async function garantirTabelaOAuthState() {
+    if (tabelaOAuthStateOk) return;
+    await executeQuery(
+        `CREATE TABLE IF NOT EXISTS mp_oauth_state (
+            state VARCHAR(120) NOT NULL,
+            id_motorista INT NULL DEFAULT NULL,
+            expira_em DATETIME NOT NULL,
+            criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (state)
+        )`
+    );
+    const cols = await executeQuery('SHOW COLUMNS FROM `mp_oauth_state`');
+    const nomes = new Set(cols.map(c => c.Field));
+    if (!nomes.has('id_motorista')) await executeQuery('ALTER TABLE `mp_oauth_state` ADD COLUMN `id_motorista` INT NULL DEFAULT NULL');
+    if (!nomes.has('expira_em')) await executeQuery('ALTER TABLE `mp_oauth_state` ADD COLUMN `expira_em` DATETIME NULL DEFAULT NULL');
+    cacheColunas.delete('mp_oauth_state');
+    tabelaOAuthStateOk = true;
+}
+
+async function motoristaDoUsuarioMP(idUsuario) {
+    if (!idUsuario) return null;
+    const rows = await executeQuery(
+        `SELECT id_motorista, id_estabelecimento, mp_access_token, mp_user_id, mp_conectado_em
+           FROM motorista WHERE id_usuario = ? LIMIT 1`,
+        [idUsuario]
+    );
+    return rows[0] || null;
+}
+
+function urlRedirectOAuthMotoboy() {
+    const fixa = String(process.env.MP_OAUTH_REDIRECT_URI || '').trim();
+    if (fixa) return fixa;
+    const base = urlPublicaDaApi();
+    return base ? `${base}/integracoes/mercadopago/callback` : '';
+}
+
+function urlPortalMotoboy(query) {
+    const base = String(process.env.MOTOBOY_PORTAL_URL || process.env.PORTAL_URL || '').trim().replace(/\/+$/, '');
+    return `${base}/motoboy-integracoes?${query}`;
+}
+
+app.get('/motoboy/integracoes/mercadopago/status', token.ValidateJWT, async (req, res) => {
+    try {
+        const mot = await motoristaDoUsuarioMP(req.id_usuario);
+        if (!mot) return res.status(404).json({ error: 'Motoboy não encontrado para este usuário.' });
+        return res.status(200).json({
+            conectado: Boolean(mot.mp_access_token),
+            mp_user_id: mot.mp_user_id || null,
+            mp_conectado_em: mot.mp_conectado_em || null
+        });
+    } catch (e) {
+        console.error('[MotoboyMP] Erro ao consultar status da integração:', e);
+        return res.status(500).json({ error: 'Erro ao consultar a integração com o Mercado Pago.' });
+    }
+});
+
+app.get('/motoboy/integracoes/mercadopago/conectar', token.ValidateJWT, async (req, res) => {
+    try {
+        if (!process.env.MP_CLIENT_ID || !process.env.MP_CLIENT_SECRET) {
+            return res.status(500).json({ error: 'MP_CLIENT_ID / MP_CLIENT_SECRET não configurados no servidor.' });
+        }
+        const redirectUri = urlRedirectOAuthMotoboy();
+        if (!redirectUri) {
+            return res.status(500).json({ error: 'URL pública da API não configurada (defina API_PUBLIC_URL ou MP_OAUTH_REDIRECT_URI).' });
+        }
+        const mot = await motoristaDoUsuarioMP(req.id_usuario);
+        if (!mot) return res.status(404).json({ error: 'Motoboy não encontrado para este usuário.' });
+
+        await garantirTabelaOAuthState();
+        const state = `mb_${mot.id_motorista}_${require('crypto').randomBytes(16).toString('hex')}`;
+        await executeQuery('DELETE FROM mp_oauth_state WHERE expira_em < NOW()');
+
+        const colsState = await obterColunas('mp_oauth_state');
+        const campos = ['state', 'id_motorista'];
+        const valores = [state, mot.id_motorista];
+        if (colsState.has('id_estabelecimento')) { campos.push('id_estabelecimento'); valores.push(mot.id_estabelecimento || null); }
+        await executeQuery(
+            `INSERT INTO mp_oauth_state (${campos.map(c => `\`${c}\``).join(', ')}, \`expira_em\`)
+             VALUES (${campos.map(() => '?').join(', ')}, DATE_ADD(NOW(), INTERVAL 15 MINUTE))`,
+            valores
+        );
+
+        const url = 'https://auth.mercadopago.com/authorization?' + new URLSearchParams({
+            client_id: String(process.env.MP_CLIENT_ID),
+            response_type: 'code',
+            platform_id: 'mp',
+            state,
+            redirect_uri: redirectUri
+        }).toString();
+        return res.status(200).json({ url });
+    } catch (e) {
+        console.error('[MotoboyMP] Erro ao gerar a URL de conexão:', e);
+        return res.status(500).json({ error: 'Erro ao gerar a conexão com o Mercado Pago.' });
+    }
+});
+
+app.get('/integracoes/mercadopago/callback', async (req, res) => {
+    const state = String(req.query.state || '');
+    if (!state.startsWith('mb_')) {
+        return res.status(400).send('State inválido ou fluxo não suportado.');
+    }
+    const code = String(req.query.code || '');
+    if (req.query.error || !code) {
+        console.warn('[MotoboyMP] Callback sem code (autorização negada?):', req.query.error || 'sem code');
+        return res.redirect(urlPortalMotoboy('mp=erro'));
+    }
+    try {
+        await garantirTabelaOAuthState();
+        const st = await executeQuery(
+            'SELECT id_motorista FROM mp_oauth_state WHERE state = ? AND expira_em >= NOW() LIMIT 1', [state]
+        );
+        if (!st.length || !st[0].id_motorista) {
+            return res.redirect(urlPortalMotoboy('mp=expirado'));
+        }
+        const idMotorista = st[0].id_motorista;
+
+        const r = await axios.post('https://api.mercadopago.com/oauth/token', {
+            client_id: process.env.MP_CLIENT_ID,
+            client_secret: process.env.MP_CLIENT_SECRET,
+            grant_type: 'authorization_code',
+            code,
+            redirect_uri: urlRedirectOAuthMotoboy()
+        }, { headers: { 'Content-Type': 'application/json' }, timeout: 20000 });
+
+        const d = r.data || {};
+        if (!d.access_token) throw new Error('O Mercado Pago não devolveu o access_token.');
+        await executeQuery(
+            `UPDATE motorista
+                SET mp_access_token = ?, mp_refresh_token = ?, mp_user_id = ?, mp_conectado_em = NOW()
+              WHERE id_motorista = ?`,
+            [d.access_token, d.refresh_token || null, d.user_id != null ? String(d.user_id) : null, idMotorista]
+        );
+        await executeQuery('DELETE FROM mp_oauth_state WHERE state = ?', [state]);
+        console.log(`[MotoboyMP] Motoboy ${idMotorista} conectou a conta Mercado Pago (user_id ${d.user_id}).`);
+        return res.redirect(urlPortalMotoboy('mp=ok'));
+    } catch (e) {
+        console.error('[MotoboyMP] Erro no callback OAuth:', e.response ? JSON.stringify(e.response.data) : e.message);
+        return res.redirect(urlPortalMotoboy('mp=erro'));
+    }
+});
+
+app.delete('/motoboy/integracoes/mercadopago', token.ValidateJWT, async (req, res) => {
+    try {
+        const mot = await motoristaDoUsuarioMP(req.id_usuario);
+        if (!mot) return res.status(404).json({ error: 'Motoboy não encontrado para este usuário.' });
+        await executeQuery(
+            `UPDATE motorista
+                SET mp_access_token = NULL, mp_refresh_token = NULL, mp_user_id = NULL, mp_conectado_em = NULL
+              WHERE id_motorista = ?`,
+            [mot.id_motorista]
+        );
+        return res.status(200).json({ conectado: false });
+    } catch (e) {
+        console.error('[MotoboyMP] Erro ao desconectar:', e);
+        return res.status(500).json({ error: 'Erro ao desconectar o Mercado Pago.' });
+    }
+});
+
 // Situação da chave Pix dos motoboys da loja (alerta do módulo financeiro) + entregas ainda sem repasse.
 // chave_status: 'OK' | 'SEM_CHAVE' | 'INVALIDA'. A chave completa nunca sai daqui (só os 4 últimos caracteres).
 app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
@@ -7087,6 +7379,7 @@ app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
             `SELECT m.id_motorista,
                     COALESCE(NULLIF(TRIM(u.nome), ''), 'MOTOBOY') AS nome,
                     m.chave_pix,
+                    (m.mp_access_token IS NOT NULL AND m.mp_access_token <> '') AS mp_conectado,
                     (SELECT COUNT(*) FROM pedido p
                       WHERE p.id_estabelecimento = m.id_estabelecimento AND p.id_motorista = m.id_motorista
                         AND p.status = 'F' AND p.vl_entrega > 0 AND p.id_repasse_motoboy IS NULL AND p.dt_pedido >= ?) AS entregas_sem_repasse,
@@ -7114,6 +7407,7 @@ app.get('/motoboys/pix-status', token.ValidateJWT, async (req, res) => {
                 nome: r.nome,
                 chave_status,
                 chave_final: chave ? chave.slice(-4) : null,
+                mp_conectado: Boolean(Number(r.mp_conectado)),
                 entregas_sem_repasse: Number(r.entregas_sem_repasse || 0),
                 valor_sem_repasse: Number(r.valor_sem_repasse || 0)
             };
