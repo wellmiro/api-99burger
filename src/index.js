@@ -1018,6 +1018,7 @@ app.get("/pedidos/completo/:id_pedido", token.ValidateJWT, async function (reque
                 DATE_FORMAT(p.dt_pedido, '%d/%m/%Y %H:%i:%s') AS dt_pedido,
                 p.status,
                 p.nome_cliente,
+                p.fone_cliente,
                 p.observacao,
                 p.forma_pagamento,
                 p.numero_mesa,
@@ -1235,7 +1236,8 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
             p.session_id,
             (SELECT u.nome FROM motorista m JOIN usuario u ON u.id_usuario = m.id_usuario WHERE m.id_motorista = p.id_motorista LIMIT 1) AS nome_motorista,
             COUNT(i.id_item) AS qtd_item,
-            p.nome_cliente
+            p.nome_cliente,
+            p.fone_cliente
         FROM pedido p
         LEFT JOIN pedido_item i ON i.id_pedido = p.id_pedido
         WHERE p.id_estabelecimento = ?
@@ -1246,7 +1248,7 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
             p.id_pedido, p.status, p.forma_pagamento, p.mp_status, p.dt_pedido,
             p.vl_subtotal, p.vl_entrega, p.vl_total, p.vl_falta,
             p.nome_cliente, p.numero_mesa, p.numero_pessoas, p.local_consumo,
-            p.session_id, p.id_motorista, p.comprovante_enviado, p.mp_payment_id
+            p.session_id, p.id_motorista, p.comprovante_enviado, p.mp_payment_id, p.fone_cliente
         ORDER BY p.id_pedido DESC
     `;
 
