@@ -193,8 +193,13 @@ function registrarRotasMercadoPago(app) {
 
     // 3) Callback: o Mercado Pago devolve o navegador do lojista pra cá.
     //    É pública (o navegador chega sem JWT); quem identifica a loja é o "state".
-    app.get('/integracoes/mercadopago/callback', async (req, res) => {
+    app.get('/integracoes/mercadopago/callback', async (req, res, next) => {
         const { code, state, error } = req.query;
+
+        // State do motoboy (mb_...): passa para a rota do index.js, que grava na tabela motorista.
+        // Precisa ser a primeira verificação, antes de qualquer acesso ao banco.
+        if (String(state || '').startsWith('mb_')) return next();
+
         const voltar = (resultado) => res.redirect(`${FRONTEND_URL}/integracoes?mp=${resultado}`);
 
         if (error || !code || !state) return voltar('negado');
