@@ -8538,6 +8538,13 @@ async function waCriarTabelas() {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     `);
     await waMigrarMultiSlot();
+    for (const sql of [
+        'ALTER TABLE whatsapp_contato_recente ADD COLUMN pausado_ate DATETIME NULL',
+        'ALTER TABLE whatsapp_contato_recente ADD COLUMN reativacao_enviada_em DATETIME NULL'
+    ]) {
+        try { await executeQuery(sql); }
+        catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') console.error('[WhatsApp] Coluna de automação:', e.message); }
+    }
 }
 const waTabelasProntas = waCriarTabelas().then(() => true).catch((e) => {
     console.error('[WhatsApp] Falha ao criar tabelas:', e.message);
@@ -8766,6 +8773,7 @@ async function waConectar(sessao) {
     sock.ev.on('connection.update', (u) => {
         waAoMudarConexao(sessao, sock, B, u).catch((e) => console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] connection.update:`, e.message));
     });
+    waMarcarEnviosDoRobo(sock, B);
     sock.ev.on('messages.upsert', (ev) => {
         waAoReceberMensagens(sessao, sock, B, ev).catch((e) => console.error(`[WhatsApp ${sessao.id}/${sessao.slot}] messages.upsert:`, e.message));
     });
@@ -8988,8 +8996,8 @@ async function waAoReceberMensagens(sessao, sock, B, { messages, type }) {
 async function waTratarMensagem(sessao, sock, B, msg) {
     const key = msg.key || {};
     const jid = key.remoteJid || '';
-    // Ignora: sem conteúdo, enviada pela própria loja, grupos, status, listas de transmissão e canais
-    if (!msg.message || key.fromMe) return;
+    // Ignora: sem conteúdo, grupos, status, listas de transmissão e canais
+    if (!msg.message) return;
     if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.endsWith('@newsletter') || jid === 'status@broadcast') return;
 
     const conteudo = B.normalizeMessageContent(msg.message) || {};
@@ -8997,6 +9005,17 @@ async function waTratarMensagem(sessao, sock, B, msg) {
     if (!tipo || ['protocolMessage', 'reactionMessage', 'encReactionMessage', 'pollUpdateMessage', 'keepInChatMessage'].includes(tipo)) return;
 
     const telefone = await waTelefoneDaMensagem(sock, key);
+
+    // Enviada pelo aparelho da loja: se não foi o robô, o atendente assumiu a conversa
+    if (key.fromMe) {
+        const idadeEnvio = Date.now() / 1000 - waTimestampSeg(msg.messageTimestamp);
+        if (waIdsDoRobo.has(key.id) || idadeEnvio > WA_SAUDACAO_IDADE_MAX_SEG) return;
+        if (telefone && waTelefoneValido(telefone) && telefone !== waSoDigitos(sessao.telefone)) {
+            await waPausarContato(sessao.id, telefone, sessao.slot);
+        }
+        return;
+    }
+
     if (!telefone || !waTelefoneValido(telefone)) {
         console.warn(`[WhatsApp ${sessao.id}/${sessao.slot}] Mensagem de ${jid} sem telefone identificável (LID sem mapeamento). Ignorada.`);
         return;
@@ -9050,8 +9069,15 @@ async function waTratarMensagem(sessao, sock, B, msg) {
     const texto = conteudo.conversation || conteudo.extendedTextMessage?.text;
     if (texto && await avalTratarWhatsApp(sessao.id, sock, jid, telefone, texto)) return;
 
-    // 5) Saudação
-    await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome);
+    // 5) #robo / #cardapio encerra a pausa e manda o link na hora
+    if (/(^|\s)#(robo|rob[oô]|cardapio|card[áa]pio)(?![\p{L}\d])/iu.test(String(texto || ''))) {
+        await waRetomarContato(sessao.id, telefone);
+    } else if (await waContatoPausado(sessao.id, telefone)) {
+        return;
+    }
+
+    // 6) Saudação
+    await waSaudarSeNecessario(sessao.id, sock, jid, telefone, nome, sessao.slot);
 }
 
 // ================== BRINDE (migração para o Cardápio Digital) ==================
@@ -9108,7 +9134,9 @@ const brindeTabela = (async () => {
     // Colunas novas (ignora se já existirem)
     for (const sql of [
         'ALTER TABLE estabelecimento ADD COLUMN brinde_valor_minimo DECIMAL(10,2) NOT NULL DEFAULT 40',
-        'ALTER TABLE promo_brinde ADD COLUMN valor_minimo DECIMAL(10,2) NOT NULL DEFAULT 0'
+        'ALTER TABLE promo_brinde ADD COLUMN valor_minimo DECIMAL(10,2) NOT NULL DEFAULT 0',
+        'ALTER TABLE promo_brinde ADD COLUMN lembrete_enviado TINYINT NOT NULL DEFAULT 0',
+        'ALTER TABLE promo_brinde ADD COLUMN id_slot TINYINT NULL'
     ]) {
         try { await executeQuery(sql); }
         catch (e) { if (e.code !== 'ER_DUP_FIELDNAME') throw e; }
@@ -9336,7 +9364,7 @@ async function brindeAplicar(token, idPedido, idEstab, telefone, subtotal) {
     const brindes = await brindeHistorico(idEstab, fones);
     if (brindeEmAndamento(brindes.filter(x => x.id_pedido !== idPedido))) return;
     const faltam = brindeFaltam((await brindePedidos(idEstab, fones)).filter(p => p.id_pedido !== idPedido), brindes);
-    if (b.tipo === 'NOVO' ? faltam !== null : faltam !== 0) return;
+    if (b.tipo !== 'REATIVA' && (b.tipo === 'NOVO' ? faltam !== null : faltam !== 0)) return;
     const upd = await executeQuery(
         'UPDATE promo_brinde SET id_pedido = ?, usado_em = NOW() WHERE id = ? AND id_pedido <=> ?',
         [idPedido, b.id, b.id_pedido]);
@@ -9373,7 +9401,7 @@ app.get('/cardapio_digital/:slug/brinde', async (req, res) => {
     }
 });
 
-async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
+async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome, slot) {
     const ant = await executeQuery(
         'SELECT saudacao_enviada_em FROM whatsapp_contato_recente WHERE id_estabelecimento = ? AND telefone = ? LIMIT 1',
         [idEstab, telefone.slice(0, 25)]
@@ -9446,6 +9474,13 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
             }
         }
         await sock.sendMessage(jid, { text: linhas.join('\n') });
+        // guarda o aparelho que enviou o brinde (é por ele que sai o lembrete)
+        const enviado = linhas.find(l => l.includes('?brinde='));
+        if (enviado) {
+            await executeQuery('UPDATE promo_brinde SET id_slot = ? WHERE token = ?',
+                [waNormalizarSlot(slot), enviado.split('?brinde=')[1]])
+                .catch(e => console.error('[Brinde] Falha ao gravar slot:', e.message));
+        }
     } catch (e) {
         // Não conseguiu enviar: devolve o carimbo anterior para tentar de novo na próxima mensagem
         console.error(`[WhatsApp ${idEstab}] Falha ao enviar saudação:`, e.message);
@@ -9457,6 +9492,247 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome) {
         } catch (e2) { /* ignora */ }
     }
 }
+
+// ================== AUTOMAÇÕES DO ROBÔ ==================
+const WA_PAUSA_HORAS = 2;
+const WA_REATIVA_INICIO = '18:30';
+const WA_REATIVA_FIM = '20:00';        // janela: cobre reinício do servidor e loja que abre depois das 18:30
+const WA_REATIVA_MAX_DIA = 5;
+const waIdsDoRobo = new Set();         // messageId enviados pelo robô (30s)
+
+// O ID é definido antes do envio, para o eco (fromMe) nunca ser confundido com o atendente
+function waMarcarEnviosDoRobo(sock, B) {
+    const original = sock.sendMessage.bind(sock);
+    sock.sendMessage = async (jid, conteudo, opcoes = {}) => {
+        const id = opcoes.messageId || (B.generateMessageIDV2
+            ? B.generateMessageIDV2(sock.user?.id)
+            : '3EB0' + crypto.randomBytes(9).toString('hex').toUpperCase());
+        waIdsDoRobo.add(id);
+        try {
+            return await original(jid, conteudo, { ...opcoes, messageId: id });
+        } finally {
+            setTimeout(() => waIdsDoRobo.delete(id), 30 * 1000);
+        }
+    };
+}
+
+const waFonesContato = (telefone) => waVariantesBR(waNormalizarTelefone(telefone)).map(f => f.slice(0, 25));
+
+async function waPausarContato(idEstab, telefone, slot) {
+    await executeQuery(
+        `INSERT INTO whatsapp_contato_recente (id_estabelecimento, telefone, ultimo_slot, pausado_ate)
+         VALUES (?, ?, ?, NOW() + INTERVAL ${WA_PAUSA_HORAS} HOUR)
+         ON DUPLICATE KEY UPDATE pausado_ate = VALUES(pausado_ate)`,
+        [idEstab, telefone.slice(0, 25), slot]);
+}
+
+async function waContatoPausado(idEstab, telefone) {
+    const r = await executeQuery(
+        `SELECT 1 FROM whatsapp_contato_recente
+          WHERE id_estabelecimento = ? AND telefone IN (?) AND pausado_ate > NOW() LIMIT 1`,
+        [idEstab, waFonesContato(telefone)]);
+    return r.length > 0;
+}
+
+// Encerra a pausa e zera a saudação, para o link sair na hora
+async function waRetomarContato(idEstab, telefone) {
+    await executeQuery(
+        `UPDATE whatsapp_contato_recente SET pausado_ate = NULL, saudacao_enviada_em = NULL
+          WHERE id_estabelecimento = ? AND telefone IN (?)`,
+        [idEstab, waFonesContato(telefone)]);
+}
+
+async function waLojaAberta(idEstab) {
+    const [e] = await executeQuery(
+        `SELECT nome, slug, horario_abertura, horario_fechamento, fuso_horario_cidade
+           FROM estabelecimento WHERE id_estabelecimento = ?`, [idEstab]);
+    if (!e || !e.slug) return null;
+    const semana = await carregarHorariosSemana(idEstab, e.horario_abertura, e.horario_fechamento);
+    return avaliarHorarioAgora(semana, agoraNoFuso(e.fuso_horario_cidade)).aberto ? e : null;
+}
+
+async function waNomeContato(idEstab, telefone) {
+    const [c] = await executeQuery(
+        `SELECT nome_whatsapp FROM whatsapp_contato_recente
+          WHERE id_estabelecimento = ? AND telefone IN (?) AND nome_whatsapp IS NOT NULL LIMIT 1`,
+        [idEstab, waFonesContato(telefone)]);
+    return String(c?.nome_whatsapp || '').trim();
+}
+
+const waOi = (nome) => {
+    const primeiro = String(nome || '').trim().split(/\s+/)[0];
+    return primeiro && primeiro !== '-' ? `Oi ${primeiro}` : 'Oi';
+};
+
+// ---- Lembrete: faltando 10 min para o brinde expirar ----
+async function waLembrarBrindes() {
+    await brindeTabela;
+    const lista = await executeQuery(
+        `SELECT b.id, b.id_estabelecimento, b.telefone, b.token, b.id_slot, pr.nome,
+                TIMESTAMPDIFF(SECOND, b.criado_em, NOW()) AS idade
+           FROM promo_brinde b INNER JOIN produto pr ON pr.id_produto = b.id_produto
+          WHERE b.lembrete_enviado = 0 AND b.id_slot IS NOT NULL AND b.usado_em IS NULL
+            AND b.expira_em <= NOW() + INTERVAL 10 MINUTE AND b.expira_em > NOW() + INTERVAL 7 MINUTE
+            AND (pr.qtd IS NULL OR pr.qtd > 0)`);
+    for (const b of lista) {
+        try {
+            const idEstab = b.id_estabelecimento;
+            const sessao = waSessaoConectada(idEstab, b.id_slot);
+            if (!sessao || await waContatoPausado(idEstab, b.telefone)) continue;
+            const loja = await waLojaAberta(idEstab);
+            if (!loja) continue;
+
+            // já fez pedido depois que o brinde saiu?
+            const fones = waVariantesBR(b.telefone);
+            const pedidos = await executeQuery(
+                `SELECT fone_cliente FROM pedido
+                  WHERE id_estabelecimento = ? AND status <> 'C' AND dt_pedido >= ? AND ${SQL_FONE8}`,
+                [idEstab, waBrasiliaTexto(-Number(b.idade) * 1000), fones[0].slice(-8)]);
+            if (pedidos.some(p => waMesmoFone(p.fone_cliente, fones))) continue;
+
+            // reserva antes de enviar: nunca sai duas vezes
+            const upd = await executeQuery(
+                'UPDATE promo_brinde SET lembrete_enviado = 1 WHERE id = ? AND lembrete_enviado = 0', [b.id]);
+            if (!upd.affectedRows) continue;
+            const jid = await waResolverJid(sessao.sock, b.telefone);
+            if (!jid) continue;
+            const nome = await waNomeContato(idEstab, b.telefone);
+            await sessao.sock.sendMessage(jid, {
+                text: `⏰ ${waOi(nome)}! Seu brinde (*${b.nome}*) no cardápio digital expira em *10 minutinhos*. Se ainda quiser aproveitar hoje, é só fechar por aqui: ${WA_URL_CARDAPIO(loja.slug)}?brinde=${b.token}`
+            });
+        } catch (e) {
+            console.error(`[Lembrete brinde ${b.id}]`, e.message);
+        }
+    }
+}
+
+// ---- Reativação de clientes sumidos (15 a 45 dias) ----
+// Usa o brinde normal quando o cliente tem direito; senão cria um de reativação (mínimo = ticket médio)
+async function waBrindeReativacao(idEstab, telefone) {
+    const normal = await brindeOferecer(idEstab, telefone);
+    if (normal.brinde) return normal.brinde;
+
+    const fones = waVariantesBR(waNormalizarTelefone(telefone));
+    if (brindeEmAndamento(await brindeHistorico(idEstab, fones))) return null;
+    const ticket = await ticketMedioCliente(idEstab, telefone);
+    const escolha = await brindeFidelidade(idEstab, await brindePedidos(idEstab, fones), ticket);
+    if (!escolha) return null;
+    const token = crypto.randomBytes(12).toString('hex');
+    await executeQuery(
+        `INSERT INTO promo_brinde (id_estabelecimento, token, telefone, tipo, id_produto, valor_minimo, criado_em, expira_em)
+         VALUES (?, ?, ?, 'REATIVA', ?, ?, NOW(), NOW() + INTERVAL ? MINUTE)`,
+        [idEstab, token, fones[0], escolha.prod.id_produto, ticket, BRINDE_MINUTOS]);
+    return { token, nome: escolha.prod.nome, minimo: ticket };
+}
+
+async function waCandidatosReativacao(idEstab) {
+    const DIA = 24 * 60 * 60 * 1000;
+    const pedidos = await executeQuery(
+        `SELECT fone_cliente, nome_cliente, status,
+                DATE_FORMAT(dt_pedido, '%Y-%m-%d %H:%i:%s') AS quando
+           FROM pedido
+          WHERE id_estabelecimento = ? AND status <> 'C' AND dt_pedido >= ?
+          ORDER BY dt_pedido DESC`,
+        [idEstab, waBrasiliaTexto(-45 * DIA)]);
+
+    const clientes = new Map();   // 8 últimos dígitos
+    for (const p of pedidos) {
+        const fone = waNormalizarTelefone(p.fone_cliente);
+        if (fone.length < 8) continue;
+        const chave = fone.slice(-8);
+        const c = clientes.get(chave) || { ultimo: p.quando, fone: null, nome: p.nome_cliente, finalizado: false };
+        if (!c.fone && waTelefoneValido(fone)) c.fone = fone;
+        if (p.status === 'F') c.finalizado = true;
+        clientes.set(chave, c);
+    }
+    const limite = waBrasiliaTexto(-15 * DIA);
+    return [...clientes.values()]
+        .filter(c => c.fone && c.finalizado && c.ultimo <= limite)
+        .sort((a, b) => b.ultimo.localeCompare(a.ultimo));
+}
+
+async function waReativarLoja(idEstab) {
+    if (!await waLojaAberta(idEstab)) return;
+    const hoje = waBrasiliaTexto().slice(0, 10);
+    const [ja] = await executeQuery(
+        `SELECT COUNT(*) AS n FROM whatsapp_contato_recente
+          WHERE id_estabelecimento = ? AND reativacao_enviada_em >= ?`, [idEstab, `${hoje} 00:00:00`]);
+    let restam = WA_REATIVA_MAX_DIA - Number(ja.n);
+    if (restam <= 0) return;
+
+    for (const c of await waCandidatosReativacao(idEstab)) {
+        if (restam <= 0) break;
+        try {
+            const fones = waFonesContato(c.fone);
+            const [bloqueio] = await executeQuery(
+                `SELECT 1 FROM whatsapp_contato_recente
+                  WHERE id_estabelecimento = ? AND telefone IN (?)
+                    AND (pausado_ate > NOW() OR reativacao_enviada_em >= ?) LIMIT 1`,
+                [idEstab, fones, waBrasiliaTexto(-30 * 24 * 60 * 60 * 1000)]);
+            if (bloqueio) continue;
+
+            const slot = await waSlotPreferido(idEstab, c.fone);
+            const sessao = waSessaoConectada(idEstab, slot) || waSessaoConectada(idEstab);
+            const loja = await waLojaAberta(idEstab);
+            if (!sessao || !loja) return;
+            const jid = await waResolverJid(sessao.sock, c.fone);
+            if (!jid) continue;
+            const brinde = await waBrindeReativacao(idEstab, c.fone);
+            if (!brinde) continue;
+
+            // carimba antes de enviar (conta no limite do dia e evita saudação repetida na resposta)
+            const [contato] = await executeQuery(
+                'SELECT telefone FROM whatsapp_contato_recente WHERE id_estabelecimento = ? AND telefone IN (?) LIMIT 1',
+                [idEstab, fones]);
+            await executeQuery(
+                `INSERT INTO whatsapp_contato_recente (id_estabelecimento, telefone, ultimo_slot, reativacao_enviada_em, saudacao_enviada_em)
+                 VALUES (?, ?, ?, ?, NOW())
+                 ON DUPLICATE KEY UPDATE reativacao_enviada_em = VALUES(reativacao_enviada_em), saudacao_enviada_em = NOW()`,
+                [idEstab, contato ? contato.telefone : fones[0], sessao.slot, waBrasiliaTexto()]);
+            restam--;
+
+            const nome = await waNomeContato(idEstab, c.fone) || c.nome;
+            const minimo = brinde.minimo > 0
+                ? ` em pedidos a partir de R$ ${brinde.minimo.toFixed(2).replace('.', ',')}` : '';
+            await sessao.sock.sendMessage(jid, {
+                text: `🍔 ${waOi(nome)}, bateu aquela saudade por aqui! Preparamos um presente especial para você matar a fome hoje no nosso cardápio digital: ${WA_URL_CARDAPIO(loja.slug)}?brinde=${brinde.token}\n\n🎁 *${brinde.nome}* grátis${minimo}. Vale por ${BRINDE_MINUTOS} minutos.`
+            });
+            await executeQuery('UPDATE promo_brinde SET id_slot = ? WHERE token = ?', [sessao.slot, brinde.token]);
+            await waEsperar(15000 + Math.floor(Math.random() * 15001));
+        } catch (e) {
+            console.error(`[Reativação ${idEstab}]`, e.message);
+        }
+    }
+}
+
+let waLembreteRodando = false;
+let waReativacaoRodando = false;
+setInterval(async () => {
+    if (waLembreteRodando) return;
+    waLembreteRodando = true;
+    try {
+        if (await waTabelasProntas) await waLembrarBrindes();
+    } catch (e) {
+        console.error('[Lembrete brinde]', e.message);
+    } finally {
+        waLembreteRodando = false;
+    }
+}, 60 * 1000);
+
+setInterval(async () => {
+    const hora = waBrasiliaTexto().slice(11, 16);
+    if (waReativacaoRodando || hora < WA_REATIVA_INICIO || hora > WA_REATIVA_FIM) return;
+    waReativacaoRodando = true;
+    try {
+        if (!(await waTabelasProntas)) return;
+        const lojas = new Set([...waSessoes.values()].filter(x => x.status === 'CONECTADO').map(x => x.id));
+        for (const id of lojas) await waReativarLoja(id);
+    } catch (e) {
+        console.error('[Reativação]', e.message);
+    } finally {
+        waReativacaoRodando = false;
+    }
+}, 60 * 1000);
 
 // dt_pedido é gravado em horário de Brasília (UTC-3) sem fuso; esta função faz o mesmo cálculo
 function waBrasiliaTexto(deslocamentoMs = 0) {
