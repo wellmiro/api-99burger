@@ -3285,7 +3285,7 @@ async function ticketMedioCliente(idEstab, telefone) {
           WHERE id_estabelecimento = ? AND status = 'F' AND ${SQL_FONE8}`,
         [idEstab, fones[0].slice(-8)]);
     const valores = linhas
-        .filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)))
+        .filter(p => waMesmoFone(p.fone_cliente, fones))
         .map(p => Number(p.subtotal))
         .filter(v => v > 0);
     if (!valores.length) return OFERTA_TICKET_PADRAO;
@@ -8644,6 +8644,13 @@ function waVariantesBR(d) {
     return lista;
 }
 
+// Pedido gravado sem DDD (8 ou 9 dígitos) conta se o final do número bater com o do cliente
+function waMesmoFone(fonePedido, fones) {
+    const d = waNormalizarTelefone(fonePedido);
+    if (d.length === 8 || d.length === 9) return fones.some(f => f.endsWith(d));
+    return fones.includes(d);
+}
+
 // null = número sem WhatsApp / inválido
 async function waResolverJid(sock, telefone) {
     const d = waNormalizarTelefone(telefone);
@@ -9148,7 +9155,7 @@ async function brindePedidos(idEstab, fones) {
           WHERE id_estabelecimento = ? AND status <> 'C' AND ${SQL_SEM_MESA} AND ${SQL_FONE8}
           ORDER BY id_pedido DESC`,
         [idEstab, fones[0].slice(-8)]);
-    return r.filter(p => fones.includes(waNormalizarTelefone(p.fone_cliente)));
+    return r.filter(p => waMesmoFone(p.fone_cliente, fones));
 }
 
 async function brindeHistorico(idEstab, fones) {
