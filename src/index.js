@@ -1147,22 +1147,96 @@ app.post('/insumos', token.ValidateJWT, (req, res) => {
 
 
 
+// ===================================================================================
+// EDIÇÃO DE ITENS EM PEDIDO ABERTO (PDV)
+// ===================================================================================
+function erroHttp(status, mensagem) {
+    const e = new Error(mensagem);
+    e.httpStatus = status;
+    return e;
+}
+
+// null = pode editar; senão devolve o motivo do bloqueio
+function motivoBloqueioEdicao(p) {
+    const status = String(p.status || '').toUpperCase();
+    const mp = String(p.mp_status || '').toLowerCase();
+    if (status === 'F') return 'Pedido já finalizado: não é possível alterar os itens.';
+    if (status === 'C') return 'Pedido cancelado: não é possível alterar os itens.';
+    if (mp === 'approved' || mp === 'manual') return 'Pedido já pago no Pix: não é possível alterar os itens.';
+    // QR/copia e cola já enviado com valor fixo: mudar os itens deixaria o valor do Pix errado
+    if (status === 'W' || (mp === 'pending' && p.mp_payment_id)) {
+        return 'Há um Pix aguardando pagamento com o valor atual: não é possível alterar os itens.';
+    }
+    return null;
+}
+
+// Executa a alteração com o pedido travado (FOR UPDATE): ninguém finaliza/paga no meio
+async function comPedidoTravado(idPedido, idEstab, fn) {
+    const { conn, liberar } = await obterConexaoTransacao();
+    try {
+        await queryConn(conn, 'START TRANSACTION');
+        const rows = await queryConn(
+            conn,
+            `SELECT id_pedido, status, mp_status, mp_payment_id, session_id, vl_entrega, vl_total,
+                    vl_comissao, dinheiro, local_consumo
+               FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ? FOR UPDATE`,
+            [idPedido, idEstab]
+        );
+        if (!rows.length) throw erroHttp(404, 'Pedido não localizado.');
+        const resultado = await fn(conn, rows[0]);
+        await queryConn(conn, 'COMMIT');
+        return resultado;
+    } catch (err) {
+        try { await queryConn(conn, 'ROLLBACK'); } catch (e) { /* ignora */ }
+        throw err;
+    } finally {
+        liberar();
+    }
+}
+
+// vl_subtotal / vl_total / troco / comissão a partir dos itens gravados
+async function recalcularTotaisPedidoConn(conn, pedido) {
+    const soma = await queryConn(conn, 'SELECT COALESCE(SUM(vl_total), 0) AS subtotal FROM pedido_item WHERE id_pedido = ?', [pedido.id_pedido]);
+    const subtotal = deCentavos(emCentavos(soma[0].subtotal));
+    const total = deCentavos(emCentavos(subtotal) + emCentavos(pedido.vl_entrega));
+    const dinheiro = Number(pedido.dinheiro) || 0;
+    const troco = dinheiro > 0 ? Math.max(0, deCentavos(emCentavos(dinheiro) - emCentavos(total))) : 0;
+
+    await queryConn(conn, 'UPDATE pedido SET vl_subtotal = ?, vl_total = ?, troco = ? WHERE id_pedido = ?',
+        [subtotal, total, troco, pedido.id_pedido]);
+    await sincronizarComissaoPedido(pedido.id_pedido, conn);
+
+    // Débito em aberto (ainda não abatido em nenhum Pix) acompanha o novo valor
+    if (emCentavos(total) !== emCentavos(pedido.vl_total)) {
+        const comissao = calcularTaxaPlataforma(total);
+        await queryConn(
+            conn,
+            `UPDATE repasse_lancamento
+                SET vl_comissao_aberto = ?, vl_comissao = ?
+              WHERE id_pedido = ? AND status = 'ABERTO'
+                AND vl_comissao_aberto = vl_comissao AND vl_motoboy_aberto = vl_taxa_motoboy`,
+            [comissao, comissao, pedido.id_pedido]
+        );
+    }
+    return { subtotal, total };
+}
+
+function responderErroEdicao(res, err, contexto) {
+    if (err.httpStatus) return res.status(err.httpStatus).json({ error: err.message });
+    console.error(contexto, err);
+    return res.status(500).json({ message: 'Erro interno', error: err.message });
+}
+
 app.put("/pedidos/atualizar_valor_total/:id_pedido", token.ValidateJWT, async function (request, response) {
-    const idPedido = request.params.id_pedido;
+    const idPedido = parseInt(request.params.id_pedido, 10);
     const id_estabelecimento = request.id_estabelecimento;
 
     try {
-        await executeQuery(
-            `UPDATE pedido 
-             SET vl_total = (
-                 SELECT COALESCE(SUM(vl_total), 0) + vl_entrega 
-                 FROM pedido_item 
-                 WHERE id_pedido = ?
-             ) 
-             WHERE id_pedido = ? AND id_estabelecimento = ?`,
-            [idPedido, idPedido, id_estabelecimento]
-        );
-        await sincronizarComissaoPedido(idPedido);
+        await comPedidoTravado(idPedido, id_estabelecimento, async (conn, pedido) => {
+            // Pedido finalizado / cancelado / pago: o valor fica congelado
+            if (motivoBloqueioEdicao(pedido)) return;
+            await recalcularTotaisPedidoConn(conn, pedido);
+        });
 
         const saldo = await recalcularSaldoPedido(idPedido, id_estabelecimento);
 
@@ -1172,8 +1246,7 @@ app.put("/pedidos/atualizar_valor_total/:id_pedido", token.ValidateJWT, async fu
             ...saldo
         });
     } catch (err) {
-        console.error("Erro ao atualizar valor total:", err);
-        return response.status(500).send(err);
+        return responderErroEdicao(response, err, "Erro ao atualizar valor total:");
     }
 });
 
@@ -2021,20 +2094,51 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
   });
 
 
-  app.delete("/pedidos/itens/:id_item", function (request, response) {
+  app.delete("/pedidos/itens/:id_item", token.ValidateJWT, async function (request, response) {
+      const idItem = parseInt(request.params.id_item, 10);
+      const idEstab = request.id_estabelecimento;
+      if (!idItem) return response.status(400).json({ error: 'Item inválido.' });
 
-      // Exemplo: DELETE http://localhost:3000/pedidos/itens/500
+      try {
+          const achado = await executeQuery(
+              `SELECT i.id_pedido FROM pedido_item i
+                 INNER JOIN pedido p ON p.id_pedido = i.id_pedido
+                WHERE i.id_item = ? AND p.id_estabelecimento = ?`,
+              [idItem, idEstab]
+          );
+          if (!achado.length) return response.status(404).json({ error: 'Item não encontrado.' });
+          const idPedido = achado[0].id_pedido;
 
-      let ssql = "DELETE FROM pedido_item WHERE id_item = ?";
+          const totais = await comPedidoTravado(idPedido, idEstab, async (conn, pedido) => {
+              const bloqueio = motivoBloqueioEdicao(pedido);
+              if (bloqueio) throw erroHttp(409, bloqueio);
 
-      db.query(ssql, [request.params.id_item], function (err, result) {
-          if (err) {
-              return response.status(500).send(err);
-          } else {
-              return response.status(200).json({ id_item: request.params.id_item });
-          }
-      });
+              const itens = await queryConn(conn, 'SELECT id_item, vl_total FROM pedido_item WHERE id_pedido = ?', [idPedido]);
+              if (itens.length <= 1) {
+                  throw erroHttp(409, 'Este é o único item do pedido. Para retirar tudo, cancele o pedido.');
+              }
 
+              const restante = itens.filter(i => i.id_item !== idItem)
+                  .reduce((acc, i) => acc + emCentavos(i.vl_total), 0) + emCentavos(pedido.vl_entrega);
+              const pagos = await queryConn(conn, 'SELECT COALESCE(SUM(valor_pago), 0) AS pago FROM divisao_pagamento WHERE id_pedido = ?', [idPedido]);
+              if (emCentavos(pagos[0].pago) > restante) {
+                  throw erroHttp(409, 'O valor já recebido ficaria maior que o total do pedido. Estorne um pagamento antes de excluir o item.');
+              }
+
+              await queryConn(conn, 'DELETE FROM pedido_item WHERE id_item = ? AND id_pedido = ?', [idItem, idPedido]);
+              return recalcularTotaisPedidoConn(conn, pedido);
+          });
+
+          const saldo = await recalcularSaldoPedido(idPedido, idEstab);
+          return response.status(200).json({
+              id_item: idItem,
+              id_pedido: idPedido,
+              vl_total: totais.total,
+              vl_falta: saldo ? saldo.vl_falta : totais.total
+          });
+      } catch (err) {
+          return responderErroEdicao(response, err, 'Erro ao excluir item:');
+      }
   });
 
   // 1) GET: Lista totais + pagamentos parciais já lançados na mesa/pedido
@@ -3117,52 +3221,41 @@ async function waIdentificarClientePdv(idEstab, p) {
 
 app.post('/pedidos/:id/itens', token.ValidateJWT, async (req, res) => {
     const id_pedido = parseInt(req.params.id, 10);
-    const { itens, id_estabelecimento } = req.body;
-    const idEstab = id_estabelecimento || req.id_estabelecimento;
+    const { itens } = req.body;
+    const idEstab = req.id_estabelecimento; // sempre do token, nunca do body
 
     if (!id_pedido || !Array.isArray(itens) || !itens.length || !idEstab) {
         return res.status(400).json({ error: 'Dados incompletos para adicionar itens.' });
     }
 
     try {
-        const valores = itens.map(i => [
-            id_pedido, i.id_produto, i.qtd, i.vl_unitario, i.vl_total, i.observacao || null
-        ]);
+        const totais = await comPedidoTravado(id_pedido, idEstab, async (conn, pedido) => {
+            const bloqueio = motivoBloqueioEdicao(pedido);
+            if (bloqueio) throw erroHttp(409, bloqueio);
 
-        await executeQuery(
-            `INSERT INTO pedido_item (id_pedido, id_produto, qtd, vl_unitario, vl_total, observacao) VALUES ?`,
-            [valores]
-        );
-
-        const totalItensNovos = itens.reduce((acc, i) => acc + (Number(i.vl_total) || 0), 0);
-
-        await executeQuery(
-            `UPDATE pedido SET vl_total = vl_total + ? WHERE id_pedido = ? AND id_estabelecimento = ?`,
-            [totalItensNovos, id_pedido, idEstab]
-        );
-        await sincronizarComissaoPedido(id_pedido);
+            const valores = itens.map(i => [
+                id_pedido, i.id_produto, i.qtd, i.vl_unitario, i.vl_total, i.observacao || null
+            ]);
+            await queryConn(conn,
+                'INSERT INTO pedido_item (id_pedido, id_produto, qtd, vl_unitario, vl_total, observacao) VALUES ?',
+                [valores]);
+            return recalcularTotaisPedidoConn(conn, pedido);
+        });
 
         const saldo = await recalcularSaldoPedido(id_pedido, idEstab);
-
-        const rowsPedido = await executeQuery(
-            "SELECT nome_cliente, vl_total, vl_falta, local_consumo FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?",
+        const rows = await executeQuery(
+            'SELECT local_consumo FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?',
             [id_pedido, idEstab]
         );
 
-        if (rowsPedido.length === 0) {
-            return res.status(404).json({ error: 'Pedido não localizado.' });
-        }
-
         return res.status(201).json({
             message: 'Itens adicionados com sucesso',
-            novo_total: rowsPedido[0].vl_total,
-            vl_falta: saldo ? saldo.vl_falta : rowsPedido[0].vl_falta,
-            local: rowsPedido[0].local_consumo
+            novo_total: totais.total,
+            vl_falta: saldo ? saldo.vl_falta : totais.total,
+            local: rows.length ? rows[0].local_consumo : null
         });
-
     } catch (err) {
-        console.error("Erro ao adicionar itens:", err);
-        return res.status(500).json({ message: 'Erro interno', error: err.message });
+        return responderErroEdicao(res, err, 'Erro ao adicionar itens:');
     }
 });
 
