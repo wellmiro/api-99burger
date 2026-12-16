@@ -7340,6 +7340,7 @@ app.get('/motoboy/integracoes/mercadopago/conectar', token.ValidateJWT, async (r
 
 app.get('/integracoes/mercadopago/callback', async (req, res) => {
     const state = String(req.query.state || '');
+    console.log('[MotoboyMP] Callback recebido:', { temCode: Boolean(req.query.code), erro: req.query.error || null, stateMotoboy: state.startsWith('mb_') });
     if (!state.startsWith('mb_')) {
         return res.status(400).send('State inválido ou fluxo não suportado.');
     }
@@ -7354,6 +7355,7 @@ app.get('/integracoes/mercadopago/callback', async (req, res) => {
             'SELECT id_motorista FROM mp_oauth_state WHERE state = ? AND expira_em >= NOW() LIMIT 1', [state]
         );
         if (!st.length || !st[0].id_motorista) {
+            console.warn('[MotoboyMP] State expirado ou não encontrado.');
             return res.redirect(urlPortalMotoboy('mp=expirado'));
         }
         const idMotorista = st[0].id_motorista;
