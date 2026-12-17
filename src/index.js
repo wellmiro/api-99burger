@@ -311,7 +311,7 @@ async function resolverLocalizacoes(pedidos, loja, idEstab) {
 
 // --- ROTAS DO MERCADO PAGO ---
 const registrarRotasMercadoPago = require("./routes/mercadopago");
-// (registro das rotas da loja movido para depois do callback do motoboy)
+// (rotas da loja registradas depois do callback do motoboy, mais abaixo)
 
 // Recalcula o total pago na divisao_pagamento e atualiza pedido.vl_falta
 async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
@@ -7467,6 +7467,7 @@ app.get('/motoboy/integracoes/mercadopago/conectar', token.ValidateJWT, async (r
             client_id: String(process.env.MP_CLIENT_ID),
             response_type: 'code',
             platform_id: 'mp',
+            prompt: 'login',
             state,
             redirect_uri: redirectUri
         }).toString();
@@ -7481,7 +7482,7 @@ app.get('/integracoes/mercadopago/callback', async (req, res, next) => {
     const state = String(req.query.state || '');
     console.log('[MotoboyMP] Callback recebido:', { temCode: Boolean(req.query.code), erro: req.query.error || null, stateMotoboy: state.startsWith('mb_') });
     if (!state.startsWith('mb_')) {
-        return next(); // não é motoboy: segue para a conexão da loja (routes/mercadopago)
+        return next(); // não é motoboy: segue para a conexão da loja
     }
     const code = String(req.query.code || '');
     if (req.query.error || !code) {
@@ -7509,11 +7510,37 @@ app.get('/integracoes/mercadopago/callback', async (req, res, next) => {
 
         const d = r.data || {};
         if (!d.access_token) throw new Error('O Mercado Pago não devolveu o access_token.');
+        // TRAVA CRUZADA: a conta não pode ser da loja nem de outro entregador
+        const mpUserId = String(d.user_id || String(d.access_token).split('-').pop() || '').trim();
+        if (!/^\d+$/.test(mpUserId)) throw new Error('Não foi possível identificar a conta Mercado Pago.');
+
+        const colsEstabMP = await obterColunas('estabelecimento');
+        const filtros = ["SUBSTRING_INDEX(mp_access_token, '-', -1) = ?"];
+        if (colsEstabMP.has('mp_user_id')) filtros.push('mp_user_id = ?');
+        const daLoja = await executeQuery(
+            `SELECT id_estabelecimento FROM estabelecimento WHERE ${filtros.join(' OR ')} LIMIT 1`,
+            filtros.map(() => mpUserId)
+        );
+        if (daLoja.length) {
+            console.warn(`[MP OAuth Motoboy] Bloqueado: conta ${mpUserId} já vinculada à loja ${daLoja[0].id_estabelecimento} (motorista ${idMotorista})`);
+            await executeQuery('DELETE FROM mp_oauth_state WHERE state = ?', [state]);
+            return res.redirect(urlPortalMotoboy('mp=erro_conta_loja'));
+        }
+        const deOutro = await executeQuery(
+            'SELECT id_motorista FROM motorista WHERE mp_user_id = ? AND id_motorista <> ? LIMIT 1',
+            [mpUserId, idMotorista]
+        );
+        if (deOutro.length) {
+            console.warn(`[MP OAuth Motoboy] Bloqueado: conta ${mpUserId} já vinculada ao motorista ${deOutro[0].id_motorista}`);
+            await executeQuery('DELETE FROM mp_oauth_state WHERE state = ?', [state]);
+            return res.redirect(urlPortalMotoboy('mp=erro_conta_em_uso'));
+        }
+
         await executeQuery(
             `UPDATE motorista
                 SET mp_access_token = ?, mp_refresh_token = ?, mp_user_id = ?, mp_conectado_em = NOW()
               WHERE id_motorista = ?`,
-            [d.access_token, d.refresh_token || null, d.user_id != null ? String(d.user_id) : null, idMotorista]
+            [d.access_token, d.refresh_token || null, mpUserId, idMotorista]
         );
         await executeQuery('DELETE FROM mp_oauth_state WHERE state = ?', [state]);
         console.log(`[MotoboyMP] Motoboy ${idMotorista} conectou a conta Mercado Pago (user_id ${d.user_id}).`);
@@ -7524,7 +7551,7 @@ app.get('/integracoes/mercadopago/callback', async (req, res, next) => {
     }
 });
 
-// Rotas da loja: registradas DEPOIS do callback do motoboy, para o state mb_ nunca cair na loja
+// Depois do callback do motoboy, para o state mb_ nunca cair na rota da loja
 registrarRotasMercadoPago(app);
 
 app.delete('/motoboy/integracoes/mercadopago', token.ValidateJWT, async (req, res) => {
