@@ -311,7 +311,7 @@ async function resolverLocalizacoes(pedidos, loja, idEstab) {
 
 // --- ROTAS DO MERCADO PAGO ---
 const registrarRotasMercadoPago = require("./routes/mercadopago");
-registrarRotasMercadoPago(app);
+// (registro das rotas da loja movido para depois do callback do motoboy)
 
 // Recalcula o total pago na divisao_pagamento e atualiza pedido.vl_falta
 async function recalcularSaldoPedido(id_pedido, id_estabelecimento) {
@@ -7477,11 +7477,11 @@ app.get('/motoboy/integracoes/mercadopago/conectar', token.ValidateJWT, async (r
     }
 });
 
-app.get('/integracoes/mercadopago/callback', async (req, res) => {
+app.get('/integracoes/mercadopago/callback', async (req, res, next) => {
     const state = String(req.query.state || '');
     console.log('[MotoboyMP] Callback recebido:', { temCode: Boolean(req.query.code), erro: req.query.error || null, stateMotoboy: state.startsWith('mb_') });
     if (!state.startsWith('mb_')) {
-        return res.status(400).send('State inválido ou fluxo não suportado.');
+        return next(); // não é motoboy: segue para a conexão da loja (routes/mercadopago)
     }
     const code = String(req.query.code || '');
     if (req.query.error || !code) {
@@ -7523,6 +7523,9 @@ app.get('/integracoes/mercadopago/callback', async (req, res) => {
         return res.redirect(urlPortalMotoboy('mp=erro'));
     }
 });
+
+// Rotas da loja: registradas DEPOIS do callback do motoboy, para o state mb_ nunca cair na loja
+registrarRotasMercadoPago(app);
 
 app.delete('/motoboy/integracoes/mercadopago', token.ValidateJWT, async (req, res) => {
     try {
