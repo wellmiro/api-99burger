@@ -2141,6 +2141,44 @@ app.delete('/categorias/:id', token.ValidateJWT, (req, res) => {
       }
   });
 
+  // Altera só a observação de um item já lançado (ex.: "sem milho"), sem apagar e relançar o pedido
+  app.put("/pedidos/itens/:id_item/observacao", token.ValidateJWT, async function (request, response) {
+      const idItem = parseInt(request.params.id_item, 10);
+      const idEstab = request.id_estabelecimento;
+      const obs = String((request.body && request.body.observacao) || '').replace(/\s+/g, ' ').trim();
+      if (!idItem) return response.status(400).json({ error: 'Item inválido.' });
+      if (obs.length > 200) return response.status(400).json({ error: 'Observação muito longa (máximo 200 caracteres).' });
+
+      try {
+          const achado = await executeQuery(
+              `SELECT i.id_pedido FROM pedido_item i
+                 INNER JOIN pedido p ON p.id_pedido = i.id_pedido
+                WHERE i.id_item = ? AND p.id_estabelecimento = ?`,
+              [idItem, idEstab]
+          );
+          if (!achado.length) return response.status(404).json({ error: 'Item não encontrado.' });
+          const idPedido = achado[0].id_pedido;
+
+          await comPedidoTravado(idPedido, idEstab, async (conn, pedido) => {
+              const bloqueio = motivoBloqueioEdicao(pedido);
+              if (bloqueio) throw erroHttp(409, bloqueio);
+
+              const atual = await queryConn(conn, 'SELECT observacao FROM pedido_item WHERE id_item = ? AND id_pedido = ?', [idItem, idPedido]);
+              if (!atual.length) throw erroHttp(404, 'Item não encontrado.');
+              // brinde e oferta têm o texto usado para identificar o item na comanda
+              if (/^\s*(OFERTA|BRINDE)/i.test(String(atual[0].observacao || ''))) {
+                  throw erroHttp(409, 'Item de brinde/oferta não pode ter a observação alterada.');
+              }
+              await queryConn(conn, 'UPDATE pedido_item SET observacao = ? WHERE id_item = ? AND id_pedido = ?',
+                  [obs || null, idItem, idPedido]);
+          });
+
+          return response.status(200).json({ id_item: idItem, id_pedido: idPedido, observacao: obs });
+      } catch (err) {
+          return responderErroEdicao(response, err, 'Erro ao alterar observação do item:');
+      }
+  });
+
   // 1) GET: Lista totais + pagamentos parciais já lançados na mesa/pedido
 app.get("/pedidos/:id_pedido/pagamentos", token.ValidateJWT, async (req, res) => {
     const { id_pedido } = req.params;
