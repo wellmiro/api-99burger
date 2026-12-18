@@ -3306,7 +3306,7 @@ const TTL_IDEMPOTENCIA_MS = 10 * 60 * 1000;
 // ===================================================================================
 // OFERTA NA SACOLA (order bump)
 // A) abaixo do mínimo do brinde ativo: sugere até 3 itens a preço normal
-// B) subtotal >= 80% do ticket médio do cliente: 1 item com 20% OFF, de tipo diferente do que domina a sacola
+// B) subtotal >= 80% do ticket médio do cliente: 1 item com 10% OFF, de tipo diferente do que domina a sacola
 // ===================================================================================
 const OFERTA_TICKET_PADRAO = 25;   // só para quem nunca finalizou pedido
 const OFERTA_TOLERANCIA = 0.8;     // vale a partir de 80% do ticket médio
@@ -3331,8 +3331,10 @@ async function ticketMedioCliente(idEstab, telefone) {
 }
 
 const ofertaMinimoCentavos = (meta) => Math.round(emCentavos(meta) * OFERTA_TOLERANCIA);
-const OFERTA_TAG = 'DESCONTO_20';
-const OFERTA_OBS = 'OFERTA 20% OFF';
+// Nenhuma oferta da loja passa de 10% OFF
+const OFERTA_DESCONTO_MAX = 10;
+const OFERTA_TAG = 'DESCONTO_BUMP';      // oferta exclusiva da sacola (10% OFF)
+const OFERTA_OBS = 'OFERTA 10% OFF';
 const OFERTA_FAV_TAG = 'DESCONTO_10';   // favorito que fecha a meta do brinde
 const OFERTA_FAV_OBS = 'OFERTA 10% OFF';
 const ofertaPreco10 = (preco) => Math.round(emCentavos(preco) * 0.9) / 100;
@@ -3349,7 +3351,15 @@ function ofertaTipo(prod) {
     return 'OUTRO';
 }
 
-const ofertaPreco20 = (preco) => Math.round(emCentavos(preco) * 0.8) / 100;
+// Só item BEM BARATO entra em sugestão de sacola e em oferta com desconto
+const OFERTA_PRECO_MIN = 1;        // piso só para não pegar item zerado
+const OFERTA_PRECO_MAX = 5;        // teto do item da oferta exclusiva (10% OFF)
+const OFERTA_SUGESTAO_MAX = 5;     // teto do item sugerido para fechar a meta do brinde
+const PRODUTO_LITRO = /(?<![\d.,])[1-9](?:[.,]\d)?\s?(?:l|lt|lts|litros?)\b/i;   // 1L, 1,5L, 2L, 2 litros...
+const PRODUTO_CARO_DEMAIS = /pizza|combo|\bkit\b|rod[ií]zio|fam[ií]lia|gigante/i;
+const ofertaBarato = (p, max) => Number(p.preco) <= max
+    && !PRODUTO_LITRO.test(p.nome || '')
+    && !PRODUTO_CARO_DEMAIS.test(`${p.nome || ''} ${p.categoria || ''}`);
 
 // Produtos que podem ser adicionados com 1 toque (qtd NULL = sem controle de estoque)
 async function ofertaCatalogo(idEstab) {
@@ -3447,14 +3457,14 @@ app.post('/pedidos/oferta-sacola', async (req, res) => {
             const falta = (emCentavos(meta) - emCentavos(subtotal)) / 100;
             const porGosto = (a, b) => vezes(b) - vezes(a) || a.preco - b.preco || b.vendas - a.vendas;
             // 1º os que fecham a meta sozinhos (sem passar muito dela); depois os que mais aproximam
-            const fecham = livres.filter(p => p.preco >= falta && p.preco <= Math.max(18, falta + 15)).sort(porGosto);
-            const aproximam = livres.filter(p => p.preco < falta && p.tipo !== 'OUTRO')
+            const fecham = livres.filter(p => ofertaBarato(p, OFERTA_SUGESTAO_MAX) && p.preco >= falta).sort(porGosto);
+            const aproximam = livres.filter(p => ofertaBarato(p, OFERTA_SUGESTAO_MAX) && p.preco < falta && p.tipo !== 'OUTRO')
                 .sort((a, b) => vezes(b) - vezes(a) || b.preco - a.preco || b.vendas - a.vendas);
             // 10% OFF em UM favorito (histórico pelo telefone), só se ainda fechar a meta com desconto
             const meus = await ofertaHistorico(idEstab, telefone, '');
             const favorito = jaTemOferta ? null : livres
                 .filter(p => meus.has(p.id_produto) && ofertaPreco10(p.preco) >= falta
-                    && p.preco <= Math.max(18, falta + 15))
+                    && ofertaBarato(p, OFERTA_SUGESTAO_MAX))
                 .sort((a, b) => meus.get(b.id_produto) - meus.get(a.id_produto) || a.preco - b.preco)[0];
             const lista = favorito
                 ? [favorito, ...[...fecham, ...aproximam].filter(p => p.id_produto !== favorito.id_produto)]
@@ -3484,11 +3494,11 @@ app.post('/pedidos/oferta-sacola', async (req, res) => {
         const dominante = ofertaTipoDominante(itens_carrinho, catalogo);
         const outroTipo = livres.filter(p => p.tipo !== dominante);
 
-        escolhido = doHistorico(outroTipo.filter(p => p.preco >= 10))
+        escolhido = doHistorico(outroTipo.filter(p => p.preco >= OFERTA_PRECO_MIN && ofertaBarato(p, OFERTA_PRECO_MAX)))
             .sort((a, b) => vezes(b) - vezes(a) || b.preco - a.preco)[0];
         if (!escolhido) {
             escolhido = outroTipo
-                .filter(p => p.tipo !== 'OUTRO' && p.preco >= 12 && p.preco <= 28)
+                .filter(p => p.tipo !== 'OUTRO' && p.preco >= OFERTA_PRECO_MIN && ofertaBarato(p, OFERTA_PRECO_MAX))
                 .sort((a, b) => b.vendas - a.vendas || b.preco - a.preco)[0];
         }
         if (!escolhido) return res.json({ tipo_oferta: null });
@@ -3498,7 +3508,7 @@ app.post('/pedidos/oferta-sacola', async (req, res) => {
             id_produto: escolhido.id_produto,
             nome: escolhido.nome,
             preco_original: escolhido.preco,
-            preco_final: ofertaPreco20(escolhido.preco)
+            preco_final: ofertaPreco10(escolhido.preco)
         });
     } catch (e) {
         console.error('[Oferta] Falha ao montar a oferta:', e.message);
@@ -3539,6 +3549,9 @@ async function conferirPrecosItens(slug, itens, telefone, exigirMeta = true) {
 
     if (promo.length > 1 || Number(promo[0].qtd) !== 1 || !(baseCents > 0)) return msgOferta;
 
+    // Trava geral: nunca mais de 10% de desconto sobre o preço do banco
+    if (emCentavos(promo[0].vl_unitario) < emCentavos(ofertaPreco10(mapa.get(Number(promo[0].id_produto))))) return msgOferta;
+
     // 10% no favorito: exige brinde aberto deste telefone, meta atingida já com desconto e item no histórico
     if (promo[0].oferta === OFERTA_FAV_TAG) {
         const idEstab = est[0].id_estabelecimento;
@@ -3554,7 +3567,7 @@ async function conferirPrecosItens(slug, itens, telefone, exigirMeta = true) {
         if (!abertos.some(b => totalCents >= emCentavos(b.valor_minimo))) return msgOferta;
         const meus = await ofertaHistorico(idEstab, telefone, '');
         const fav = (await ofertaCatalogo(idEstab)).find(p => p.id_produto === Number(promo[0].id_produto));
-        if (!fav || !fav.disponivel || !meus.has(fav.id_produto)) return msgOferta;
+        if (!fav || !fav.disponivel || !meus.has(fav.id_produto) || !ofertaBarato(fav, OFERTA_SUGESTAO_MAX)) return msgOferta;
         if (emCentavos(promo[0].vl_unitario) !== emCentavos(ofertaPreco10(fav.preco))) return msgOferta;
         promo[0].observacao = OFERTA_FAV_OBS;
         return null;
@@ -3566,8 +3579,8 @@ async function conferirPrecosItens(slug, itens, telefone, exigirMeta = true) {
     }
     const prod = (await ofertaCatalogo(est[0].id_estabelecimento))
         .find(p => p.id_produto === Number(promo[0].id_produto));
-    if (!prod || !prod.disponivel || prod.preco < 10) return msgOferta;
-    if (emCentavos(promo[0].vl_unitario) !== emCentavos(ofertaPreco20(prod.preco))) return msgOferta;
+    if (!prod || !prod.disponivel || prod.preco < OFERTA_PRECO_MIN || !ofertaBarato(prod, OFERTA_PRECO_MAX)) return msgOferta;
+    if (emCentavos(promo[0].vl_unitario) !== emCentavos(ofertaPreco10(prod.preco))) return msgOferta;
 
     promo[0].observacao = OFERTA_OBS; // sai identificado na comanda
     return null;
@@ -3626,7 +3639,7 @@ app.post('/pedidos/publico', async (req, res) => {
 
 
 
-    // Preço conferido no banco (inclui a regra do item com 20% OFF)
+    // Preço conferido no banco (inclui a regra do item com 10% OFF)
     try {
         const erroPreco = await conferirPrecosItens(p.slug, p.itens, p.fone_cliente);
         if (erroPreco) return res.status(400).json({ error: erroPreco });
@@ -9168,6 +9181,9 @@ const brindeTeto = (ticket) => ticket >= BRINDE_TICKET_ALTO ? BRINDE_TETO_ALTO
 
 // Só entra sozinho o que está na lista segura; álcool e fumo nunca entram, nem cadastrados à mão
 const BRINDE_SEGURO = /batata|catupiry|cheddar|coca|guaran|fanta|sprite|tu[i]?ba[ií]na|refri|suco|[aá]gua|a[çc]a[ií]|pastel|pudim|brigadeiro|sorvete/i;
+// Brinde nunca é pizza/combo nem bebida de litro (1L, 2L...), mesmo cadastrado à mão em promo_brinde_item
+const brindeBloqueado = (nome, categoria) => PRODUTO_LITRO.test(nome || '')
+    || PRODUTO_CARO_DEMAIS.test(`${nome || ''} ${categoria || ''}`);
 const BRINDE_PROIBIDO = /cerveja|chopp|lat[aã]o|long ?neck|skol|brahma|itaipava|heineken|budweiser|amstel|whisk|vodka|vinho|pinga|cacha[çc]a|cop[aã]o|\bdose\b|\bgin\b|\brum\b|\bice\b|conhaque|campari|catuaba|corote|licor|tequila|destilad|alco[oó]l|cigarr|tabac|palheiro|isqueiro|narguil|ess[eê]ncia/i;
 
 // Pedido feito pelo cardápio digital (o PDV via WhatsApp usa 'wa-')
@@ -9231,7 +9247,7 @@ async function brindeCandidatos(idEstab, teto) {
         [idEstab, teto]);
     const batata = (r) => (/batata/i.test(r.nome) ? 1 : 0);
     return rows
-        .filter(r => !BRINDE_PROIBIDO.test(`${r.nome} ${r.categoria || ''}`))
+        .filter(r => !BRINDE_PROIBIDO.test(`${r.nome} ${r.categoria || ''}`) && !brindeBloqueado(r.nome, r.categoria))
         .filter(r => r.ativo === null ? BRINDE_SEGURO.test(r.nome) : Number(r.ativo) === 1)
         // Entrada: item leve (batata/mais barato). Faixas maiores: o melhor item que cabe no teto
         .sort((x, y) => (teto > BRINDE_TETO_ENTRADA
@@ -9294,7 +9310,7 @@ async function brindeBoasVindas(idEstab, pedidos, teto) {
     const finalizados = pedidos.filter(p => p.status === 'F');
     if (finalizados.length) {
         const favoritos = await executeQuery(
-            `SELECT pr.id_produto, pr.nome, pr.preco, c.descricao AS categoria,
+            `SELECT pr.id_produto, pr.nome, pr.preco, c.descricao AS categoria, bi.ativo,
                     COUNT(DISTINCT pi.id_pedido) AS n
                FROM pedido_item pi
                INNER JOIN produto pr ON pr.id_produto = pi.id_produto
@@ -9306,11 +9322,14 @@ async function brindeBoasVindas(idEstab, pedidos, teto) {
                 AND COALESCE(bi.ativo, 1) = 1
                 AND NOT EXISTS (SELECT 1 FROM produto_opcao o WHERE o.id_produto = pr.id_produto
                                  AND o.ind_ativo = 'S' AND o.ind_obrigatorio = 'S')
-              GROUP BY pr.id_produto, pr.nome, pr.preco, c.descricao
+              GROUP BY pr.id_produto, pr.nome, pr.preco, c.descricao, bi.ativo
               ORDER BY n DESC, pr.preco ASC`,
             [finalizados.map(p => p.id_pedido), idEstab, BRINDE_HIST_MIN, teto]);
         // álcool e fumo nunca saem de brinde
-        const favorito = favoritos.find(f => !BRINDE_PROIBIDO.test(`${f.nome} ${f.categoria || ''}`));
+        // o favorito também passa pela lista segura (nada de pizza/refri de litro de brinde)
+        const favorito = favoritos.find(f => !BRINDE_PROIBIDO.test(`${f.nome} ${f.categoria || ''}`)
+            && !brindeBloqueado(f.nome, f.categoria)
+            && (f.ativo !== null || BRINDE_SEGURO.test(f.nome)));
         if (favorito) return { prod: favorito, minimo: 0 };
     }
     const candidatos = await brindeCandidatos(idEstab, teto);
@@ -9385,7 +9404,7 @@ async function brindeOferecer(idEstab, telefone) {
         && emCentavos(b.valor_minimo) === emCentavos(minimo));
     if (aberto) {
         const pr = await executeQuery('SELECT nome, qtd, preco FROM produto WHERE id_produto = ?', [aberto.id_produto]);
-        if (pr[0] && Number(pr[0].preco) <= teto && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
+        if (pr[0] && Number(pr[0].preco) <= teto && !brindeBloqueado(pr[0].nome, '') && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
             return resposta(aberto.token, pr[0].nome, pr[0].preco, Number(aberto.valor_minimo));
         }
     }
@@ -9525,7 +9544,6 @@ async function waSaudarSeNecessario(idEstab, sock, jid, telefone, nome, slot) {
                 linhas.push(
                     `Oi${primeiroNome ? ', ' + primeiroNome : ''}! 👋 Aqui é da *${loja.nome || 'nossa lanchonete'}*.`,
                     titulo);
-                if (brinde.tipo === 'NOVO') linhas.push(`Presente ${brinde.etapa} de ${BRINDE_BOAS_VINDAS} de boas-vindas.`);
                 linhas.push(
                     brinde.minimo > 0
                         ? `Em pedidos a partir de ${reais(brinde.minimo)} (sem contar a entrega).`
