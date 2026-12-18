@@ -3608,7 +3608,7 @@ app.post('/pedidos/publico', async (req, res) => {
     // 🛑 Antifraude da entrega: frete recalculado no servidor + cidade digitada x local do pino
     if (pedidoEhEntrega(p)) {
         if (p.pino_confirmado === false || p.pino_confirmado === 0 || p.pino_confirmado === "false") {
-            return res.status(400).json({ error: "Confirme a localização exata da entrega no mapa antes de finalizar o pedido." });
+            return res.status(400).json({ error: "Confira o endereço de entrega ou toque em \"Buscar minha localização\" antes de finalizar o pedido." });
         }
 
         try {
@@ -5930,7 +5930,7 @@ async function validarEntregaPublica(slug, p) {
 
     const lat = parseFloat(p.lat_entrega), lng = parseFloat(p.lng_entrega);
     if (!Number.isFinite(lat) || !Number.isFinite(lng))
-        throw erro(400, "Localização da entrega obrigatória. Marque o pino no mapa antes de finalizar.");
+        throw erro(400, "Localização da entrega obrigatória. Confira o endereço ou use \"Buscar minha localização\" antes de finalizar.");
 
     const estRows = await executeQuery(
         "SELECT latitude, longitude FROM estabelecimento WHERE LOWER(TRIM(slug)) = ? LIMIT 1",
@@ -5939,7 +5939,7 @@ async function validarEntregaPublica(slug, p) {
     if (estRows.length > 0 && estRows[0].latitude && estRows[0].longitude) {
         const distLoja = haversineMetros(Number(estRows[0].latitude), Number(estRows[0].longitude), lat, lng);
         if (distLoja < 15) {
-            throw erro(400, "Arraste o pino no mapa até o local da entrega (o pino ainda está em cima da lanchonete).");
+            throw erro(400, "O endereço informado é o da lanchonete. Confira o endereço de entrega ou use \"Buscar minha localização\" no local da entrega.");
         }
     }
 
@@ -5981,7 +5981,7 @@ async function validarEntregaPublica(slug, p) {
     const freteInformado = round2(Number(p.vl_entrega) || 0);
     if (Math.abs(freteServidor - freteInformado) > 0.01) {
         console.warn(`[Entrega] Frete divergente (${slug}): informado ${freteInformado} x servidor ${freteServidor} | pino ${lat},${lng}`);
-        throw erro(409, `A taxa de entrega para o local marcado no mapa é R$ ${freteServidor.toFixed(2).replace(".", ",")}. Confira o endereço e o pino e tente de novo.`);
+        throw erro(409, `A taxa de entrega para o endereço informado é R$ ${freteServidor.toFixed(2).replace(".", ",")}. Confira o endereço ou use "Buscar minha localização" e tente de novo.`);
     }
 
     // 2) a cidade/UF digitadas precisam bater com o lugar do pino
@@ -5995,7 +5995,7 @@ async function validarEntregaPublica(slug, p) {
         const ufBate = !doPino.uf || !ufDigitada || doPino.uf === ufDigitada;
         if (!cidadeBate || !ufBate) {
             console.warn(`[Entrega] Endereço x pino divergentes (${slug}): digitado "${p.cidade_entrega}/${ufDigitada}" | pino em "${doPino.nomes[0]}/${doPino.uf}"`);
-            throw erro(422, `A cidade digitada (${p.cidade_entrega}) não confere com o local marcado no mapa (${doPino.nomes[0]}). Ajuste o pino ou o endereço para o mesmo lugar.`);
+            throw erro(422, `A cidade digitada (${p.cidade_entrega}) não confere com a localização encontrada (${doPino.nomes[0]}). Confira a cidade e o endereço ou use "Buscar minha localização".`);
         }
     }
 
