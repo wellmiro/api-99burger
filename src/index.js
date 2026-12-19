@@ -9164,7 +9164,7 @@ async function waTratarMensagem(sessao, sock, B, msg) {
 // ================== BRINDE (migração para o Cardápio Digital) ==================
 // NOVO: enquanto tiver menos de 3 pedidos finalizados no Cardápio Digital (sem valor mínimo).
 // FIDELIDADE: a partir do 3º, a cada 5 pedidos digitais, com o ticket médio do cliente como mínimo.
-// O item é escolhido sozinho. promo_brinde_item é OPCIONAL: ativo=0 bloqueia, ativo=1 libera, padrao=1 prioriza.
+// O item é escolhido sozinho e é sempre batata. promo_brinde_item é OPCIONAL: ativo=0 bloqueia, padrao=1 prioriza (só entre batatas).
 const BRINDE_MINUTOS = Number(process.env.PROMO_BRINDE_MINUTOS) || 25;
 const BRINDE_A_CADA = 5;
 const BRINDE_BOAS_VINDAS = 3;  // pedidos digitais com brinde sem mínimo
@@ -9179,8 +9179,10 @@ const BRINDE_TICKET_ALTO = 120;
 const brindeTeto = (ticket) => ticket >= BRINDE_TICKET_ALTO ? BRINDE_TETO_ALTO
     : ticket >= BRINDE_TICKET_MEDIO ? BRINDE_TETO_MEDIO : BRINDE_TETO_ENTRADA;
 
-// Só entra sozinho o que está na lista segura; álcool e fumo nunca entram, nem cadastrados à mão
-const BRINDE_SEGURO = /batata|catupiry|cheddar|coca|guaran|fanta|sprite|tu[i]?ba[ií]na|refri|suco|[aá]gua|a[çc]a[ií]|pastel|pudim|brigadeiro|sorvete/i;
+// O ÚNICO brinde permitido é batata (de preferência o adicional de batata). Refri, suco, catupiry,
+// sobremesa etc. nunca saem de brinde, mesmo sendo favorito do cliente ou cadastrados em promo_brinde_item.
+const BRINDE_SEGURO = /batata/i;
+const BRINDE_ADICIONAL_BATATA = /adicional.*batata|batata.*adicional/i;
 // Brinde nunca é pizza/combo nem bebida de litro (1L, 2L...), mesmo cadastrado à mão em promo_brinde_item
 const brindeBloqueado = (nome, categoria) => PRODUTO_LITRO.test(nome || '')
     || PRODUTO_CARO_DEMAIS.test(`${nome || ''} ${categoria || ''}`);
@@ -9245,16 +9247,15 @@ async function brindeCandidatos(idEstab, teto) {
             AND NOT EXISTS (SELECT 1 FROM produto_opcao o WHERE o.id_produto = pr.id_produto
                              AND o.ind_ativo = 'S' AND o.ind_obrigatorio = 'S')`,
         [idEstab, teto]);
-    const batata = (r) => (/batata/i.test(r.nome) ? 1 : 0);
+    const adicional = (r) => (BRINDE_ADICIONAL_BATATA.test(r.nome) ? 1 : 0);
     return rows
         .filter(r => !BRINDE_PROIBIDO.test(`${r.nome} ${r.categoria || ''}`) && !brindeBloqueado(r.nome, r.categoria))
-        .filter(r => r.ativo === null ? BRINDE_SEGURO.test(r.nome) : Number(r.ativo) === 1)
-        // Entrada: item leve (batata/mais barato). Faixas maiores: o melhor item que cabe no teto
-        .sort((x, y) => (teto > BRINDE_TETO_ENTRADA
-            ? Number(y.preco) - Number(x.preco) || (Number(y.padrao) || 0) - (Number(x.padrao) || 0)
-            : (Number(y.padrao) || 0) - (Number(x.padrao) || 0)
-                || batata(y) - batata(x)
-                || Number(x.preco) - Number(y.preco))
+        // Só batata; ativo=0 em promo_brinde_item ainda bloqueia, mas ativo=1 não libera item que não seja batata
+        .filter(r => BRINDE_SEGURO.test(r.nome) && (r.ativo === null || Number(r.ativo) === 1))
+        // "Adicional de batata" sempre na frente; depois padrão marcado e, por fim, o mais barato
+        .sort((x, y) => adicional(y) - adicional(x)
+            || (Number(y.padrao) || 0) - (Number(x.padrao) || 0)
+            || Number(x.preco) - Number(y.preco)
             || Number(y.vendas) - Number(x.vendas));
 }
 
@@ -9305,7 +9306,7 @@ function brindeFaltam(pedidos, brindes) {
     return ciclo.fase === 'boas_vindas' ? null : ciclo.faltam;
 }
 
-// Boas-vindas: item mais pedido entre R$ 5 e o teto; sem histórico, o padrão da faixa
+// Boas-vindas: batata favorita entre R$ 5 e o teto; sem histórico, o adicional de batata
 async function brindeBoasVindas(idEstab, pedidos, teto) {
     const finalizados = pedidos.filter(p => p.status === 'F');
     if (finalizados.length) {
@@ -9325,22 +9326,20 @@ async function brindeBoasVindas(idEstab, pedidos, teto) {
               GROUP BY pr.id_produto, pr.nome, pr.preco, c.descricao, bi.ativo
               ORDER BY n DESC, pr.preco ASC`,
             [finalizados.map(p => p.id_pedido), idEstab, BRINDE_HIST_MIN, teto]);
-        // álcool e fumo nunca saem de brinde
-        // o favorito também passa pela lista segura (nada de pizza/refri de litro de brinde)
-        const favorito = favoritos.find(f => !BRINDE_PROIBIDO.test(`${f.nome} ${f.categoria || ''}`)
+        // o favorito só vale se for batata (adicional de batata tem prioridade); outros itens são ignorados
+        const favoritosOk = favoritos.filter(f => !BRINDE_PROIBIDO.test(`${f.nome} ${f.categoria || ''}`)
             && !brindeBloqueado(f.nome, f.categoria)
-            && (f.ativo !== null || BRINDE_SEGURO.test(f.nome)));
+            && BRINDE_SEGURO.test(f.nome));
+        const favorito = favoritosOk.find(f => BRINDE_ADICIONAL_BATATA.test(f.nome)) || favoritosOk[0];
         if (favorito) return { prod: favorito, minimo: 0 };
     }
     const candidatos = await brindeCandidatos(idEstab, teto);
-    const padrao = teto > BRINDE_TETO_ENTRADA ? candidatos[0]
-        : candidatos.find(c => /adicional.*batata|batata.*adicional/i.test(c.nome))
-            || candidatos.find(c => /batata/i.test(c.nome))
-            || candidatos[0];
+    // candidatos já vem só com batata, com o adicional de batata na frente
+    const padrao = candidatos[0];
     return padrao ? { prod: padrao, minimo: 0 } : null;
 }
 
-// Fidelidade: favorito recente (2+ vezes e em 40% dos últimos 10 pedidos); senão o padrão
+// Fidelidade: batata favorita recente (2+ vezes e em 40% dos últimos 10 pedidos); senão o adicional de batata
 async function brindeFidelidade(idEstab, pedidos, ticket) {
     const candidatos = await brindeCandidatos(idEstab, brindeTeto(ticket));
     if (!candidatos.length) return null;
@@ -9404,7 +9403,7 @@ async function brindeOferecer(idEstab, telefone) {
         && emCentavos(b.valor_minimo) === emCentavos(minimo));
     if (aberto) {
         const pr = await executeQuery('SELECT nome, qtd, preco FROM produto WHERE id_produto = ?', [aberto.id_produto]);
-        if (pr[0] && Number(pr[0].preco) <= teto && !brindeBloqueado(pr[0].nome, '') && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
+        if (pr[0] && Number(pr[0].preco) <= teto && BRINDE_SEGURO.test(pr[0].nome) && !brindeBloqueado(pr[0].nome, '') && (pr[0].qtd === null || Number(pr[0].qtd) > 0)) {
             return resposta(aberto.token, pr[0].nome, pr[0].preco, Number(aberto.valor_minimo));
         }
     }
