@@ -7963,6 +7963,41 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
     }
 });
 
+// Quando o motoboy fica online, assume os pedidos de ENTREGA do turno atual que ficaram sem motoboy
+// (ex.: cliente pediu às 18h00 e o primeiro motoboy só ficou online às 19h).
+// Um único UPDATE com "id_motorista IS NULL" é atômico: se dois motoboys ficarem online ao mesmo tempo,
+// o primeiro leva os pedidos e o segundo não encontra mais nada. Nunca derruba a troca de status.
+async function atribuirPedidosSemMotoboyAoFicarOnline(mot) {
+    try {
+        const lojaRows = await executeQuery(
+            `SELECT fuso_horario_cidade, horario_abertura, horario_fechamento
+               FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1`,
+            [mot.id_estabelecimento]
+        );
+        const loja = lojaRows[0] || {};
+        const semana = await carregarHorariosSemana(mot.id_estabelecimento, loja.horario_abertura, loja.horario_fechamento);
+        const jan = janelaDoTurnoMotoboy(semana, loja.fuso_horario_cidade);
+
+        const r = await executeQuery(
+            `UPDATE pedido
+                SET id_motorista = ?
+              WHERE id_estabelecimento = ?
+                AND id_motorista IS NULL
+                AND id_repasse_motoboy IS NULL
+                AND COALESCE(status, '') NOT IN ('C', 'W', 'F')
+                AND (vl_entrega > 0 OR UPPER(TRIM(COALESCE(local_consumo, ''))) IN ('ENTREGA', 'DELIVERY'))
+                AND dt_pedido >= ? AND dt_pedido < ?`,
+            [mot.id_motorista, mot.id_estabelecimento, mbParaMysql(jan.ini), mbParaMysql(jan.fim)]
+        );
+        const n = r.affectedRows || 0;
+        if (n > 0) console.log(`[Motoboy] ${n} pedido(s) sem motoboy atribuído(s) ao motorista ${mot.id_motorista} ao ficar online.`);
+        return n;
+    } catch (e) {
+        console.error(`[Motoboy] Falha ao atribuir pedidos sem motoboy (motorista ${mot.id_motorista}):`, e.message);
+        return 0;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PATCH /motoboy/status  { status_trabalho: 'online' | 'offline' }
 // ---------------------------------------------------------------------------
@@ -7978,10 +8013,17 @@ app.patch("/motoboy/status", token.ValidateJWT, async (req, res) => {
 
         await executeQuery("UPDATE motorista SET status_trabalho = ? WHERE id_motorista = ?", [status, mot.id_motorista]);
 
+        // Ficou online: pedidos de entrega do turno atual ainda sem motoboy passam a ser dele.
+        let pedidosAssumidos = 0;
+        if (status === "online") {
+            pedidosAssumidos = await atribuirPedidosSemMotoboyAoFicarOnline(mot);
+        }
+
         const semPix = status === "online" && !String(mot.chave_pix || "").trim();
         return res.status(200).json({
             ok: true,
             status_trabalho: status,
+            pedidos_assumidos: pedidosAssumidos,
             aviso_sem_pix: semPix,
             aviso: semPix
                 ? "Você está online, mas ainda não tem chave Pix cadastrada. Cadastre em Meus Repasses & Pix para receber seus pagamentos."
