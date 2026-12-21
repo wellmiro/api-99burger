@@ -7984,7 +7984,7 @@ async function atribuirPedidosSemMotoboyAoFicarOnline(mot) {
               WHERE id_estabelecimento = ?
                 AND id_motorista IS NULL
                 AND id_repasse_motoboy IS NULL
-                AND COALESCE(status, '') NOT IN ('C', 'W', 'F')
+                AND COALESCE(status, '') NOT IN ('C')
                 AND (vl_entrega > 0 OR UPPER(TRIM(COALESCE(local_consumo, ''))) IN ('ENTREGA', 'DELIVERY'))
                 AND dt_pedido >= ? AND dt_pedido < ?`,
             [mot.id_motorista, mot.id_estabelecimento, mbParaMysql(jan.ini), mbParaMysql(jan.fim)]
