@@ -7879,7 +7879,7 @@ app.get("/motoboy/meu-perfil", token.ValidateJWT, async (req, res) => {
               WHERE id_motorista = ? AND id_estabelecimento = ?
                 AND COALESCE(status, '') NOT IN ('C', 'W')
                 AND dt_pedido >= ? AND dt_pedido < ?
-              ORDER BY pedido.dt_pedido DESC`,
+              ORDER BY (COALESCE(pedido.status, '') = 'F') ASC, pedido.dt_pedido ASC, pedido.id_pedido ASC`,
             [mot.id_motorista, mot.id_estabelecimento, mbParaMysql(jan.ini), mbParaMysql(jan.fim)]
         );
 
@@ -8147,7 +8147,7 @@ app.get("/motoboy/meus-repasses", token.ValidateJWT, async (req, res) => {
 //   pedidos -> quem pediu primeiro é entregue primeiro
 //   perto   -> sempre vai ao destino mais próximo (vizinho mais próximo)
 // Opções com a mesma ordem de outra já listada são descartadas.
-// Campos antigos (geometry, distancia_km, duracao_min) continuam = opção "rapida".
+// Campos antigos (geometry, distancia_km, duracao_min) = primeira opção ("pedidos").
 // OSRM_BASE_URL (opcional) permite apontar para um OSRM próprio em vez do servidor público.
 // ===================================================================================
 const OSRM_BASE = process.env.OSRM_BASE_URL || "https://router.project-osrm.org";
@@ -8248,7 +8248,7 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
         WHERE id_motorista = ?
           AND id_estabelecimento = ?
           AND COALESCE(status, '') NOT IN ('F', 'C', 'W')
-        ORDER BY id_pedido ASC`,
+        ORDER BY dt_pedido ASC, id_pedido ASC`,
       [mot.id_motorista, mot.id_estabelecimento]
     );
 
@@ -8305,8 +8305,9 @@ app.get("/motoboy/rota-mapa", token.ValidateJWT, async (req, res) => {
     const matriz = pins.length > 1 ? await matrizDuracao(loja, pontosPins) : null;
     const ordemPerto = matriz ? ordemMaisPerto(matriz) : pins.map((_, i) => i);
 
-    candidatas.push({ opcao: ROTA_OPCOES[0], ordem: ordemRapida || ordemPerto });
+    // "Ordem dos pedidos" vem primeiro: é o padrão e não pode ser descartada como repetida
     candidatas.push({ opcao: ROTA_OPCOES[1], ordem: pins.map((_, i) => i) });
+    candidatas.push({ opcao: ROTA_OPCOES[0], ordem: ordemRapida || ordemPerto });
     candidatas.push({ opcao: ROTA_OPCOES[2], ordem: ordemPerto });
 
     // 2) descarta ordens repetidas
@@ -8416,6 +8417,13 @@ app.get("/motoboy/minhas-entregas", token.ValidateJWT, async (req, res) => {
     if (filtro === "historico") sql += " LIMIT 50 ";
 
     const entregas = await executeQuery(sql, params);
+    // Ativos primeiro e, em cada grupo, por ordem de entrada. Ordena depois do SELECT para o
+    // LIMIT do histórico continuar pegando os pedidos mais recentes.
+    entregas.sort((a, b) =>
+      Number(a.status === "F") - Number(b.status === "F") ||
+      String(a.dt_pedido || "").localeCompare(String(b.dt_pedido || "")) ||
+      a.id_pedido - b.id_pedido
+    );
     const localizacoes = await resolverLocalizacoes(entregas, loja, mot.id_estabelecimento);
 
     return res.status(200).json({
