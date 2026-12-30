@@ -8649,7 +8649,15 @@ const waLogger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || 'silent' });
 const WA_SAUDACAO_HORAS = 6;
 const WA_SAUDACAO_IDADE_MAX_SEG = 15 * 60;       // não saúda mensagem "velha" que chegou de uma só vez ao reconectar
 const WA_URL_CARDAPIO = (slug) => `https://cardapio-cliente.vercel.app/cardapio_digital/${slug}`;
-const WA_URL_LOCALIZACAO = (idPedido) => `https://cardapio-cliente.vercel.app/localizacao/${idPedido}`;
+// ?k= assina o link: só quem recebeu no WhatsApp vê e altera o endereço (o número do pedido é sequencial)
+function locAssinatura(idPedido) {
+    if (!AVAL_SEGREDO) return '';
+    return require('crypto').createHmac('sha256', AVAL_SEGREDO)
+        .update(`localizacao:${Number(idPedido)}`).digest('hex').slice(0, 16);
+}
+const locAutorizado = (idPedido, k) => !!AVAL_SEGREDO && String(k || '') === locAssinatura(idPedido);
+const WA_URL_LOCALIZACAO = (idPedido) =>
+    `https://cardapio-cliente.vercel.app/localizacao/${idPedido}?k=${locAssinatura(idPedido)}`;
 
 const waSessoes = new Map();                     // `${id_estabelecimento}_${slot}` -> sessão em memória
 let waBaileysPromise = null;
@@ -10292,6 +10300,33 @@ app.get(['/whatsapp/contatos-recentes', '/whatsapp/contatos'], token.ValidateJWT
 
 // Página pública "localização em 1 toque" (link enviado no resumo do pedido)
 const waLimiteLocalizacao = new Map();   // pedido -> [timestamps]
+// O que a página do link mostra. Sem assinatura válida, não devolve endereço nenhum.
+app.get('/pedidos/publico/:id/localizacao', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const idPedido = parseInt(req.params.id, 10) || 0;
+        if (!locAutorizado(idPedido, req.query.k)) return res.json({ pode_editar: false });
+
+        const [p] = await executeQuery(
+            `SELECT endereco_entrega FROM pedido
+              WHERE id_pedido = ? AND status IN ('W','A','P','E') AND dt_pedido >= ? LIMIT 1`,
+            [idPedido, waBrasiliaTexto(-12 * 60 * 60 * 1000)]);
+        if (!p) return res.status(404).json({ error: 'Pedido não encontrado ou já encerrado.' });
+
+        const e = locEnderecoAnterior(p.endereco_entrega);
+        const soBairro = !e.numero && normalizarTexto(e.endereco) === 'turvo';
+        const rua = soBairro ? '' : [e.endereco, e.bairro].filter(Boolean).join(', ');
+        return res.json({
+            pode_editar: true,
+            endereco_atual: rua ? String(p.endereco_entrega).trim() : '',
+            rua, numero: e.numero, referencia: e.referencia
+        });
+    } catch (e) {
+        console.error('[Localização pública] GET:', e.message);
+        return res.status(500).json({ error: 'Erro ao consultar o pedido.' });
+    }
+});
+
 app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
     try {
         const idPedido = parseInt(req.params.id, 10);
@@ -10334,7 +10369,7 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
         const numero = endLimpar(body.numero, 20);
         const referencia = endLimpar(body.referencia, 255);
         const endereco = endLimpar(body.endereco, 255);
-        if (numero || referencia || endereco) {
+        if (locAutorizado(idPedido, body.k) && (numero || referencia || endereco)) {
             try {
                 const dados = await locMontarDados({
                     idEstab: ped.id_estabelecimento, enderecoAnterior: ped.endereco_entrega,
