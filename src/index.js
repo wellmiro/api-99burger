@@ -11182,6 +11182,51 @@ setInterval(varrerPixPendentesAutomatico, 15 * 1000);
 setTimeout(varrerPixPendentesAutomatico, 10 * 1000);
 
 const port = process.env.PORT || 3000;
+// ================== AVALIAÇÕES NO DASHBOARD (últimos 20 dias) ==================
+app.get('/dashboard/avaliacoes', token.ValidateJWT, async (req, res) => {
+    const idEstab = req.id_estabelecimento;
+    try {
+        // Atendente não vê. Responde 200 (e não 403) porque o front desloga em 401/403.
+        const [u] = await executeQuery('SELECT funcao FROM usuario WHERE id_usuario = ? LIMIT 1', [req.id_usuario]);
+        if (!u || String(u.funcao || '').trim().toLowerCase() === 'atendente') {
+            return res.json({ permitido: false });
+        }
+
+        // criado_em é gravado em horário de Brasília, por isso não usamos NOW() do banco
+        const desde = waBrasiliaTexto(-20 * 24 * 60 * 60 * 1000);
+
+        const [r] = await executeQuery(
+            `SELECT COUNT(*) AS total, ROUND(AVG(estrelas), 2) AS media, SUM(estrelas <= 3) AS alerta
+               FROM pedido_avaliacao
+              WHERE id_estabelecimento = ? AND criado_em >= ?`, [idEstab, desde]);
+
+        const comentarios = await executeQuery(
+            `SELECT a.id_avaliacao, a.id_pedido, a.nome_cliente, a.telefone, a.estrelas, a.comentario,
+                    a.origem, DATE_FORMAT(a.criado_em, '%d/%m %H:%i') AS criado_em,
+                    p.vl_total, p.local_consumo, u.nome AS nome_entregador
+               FROM pedido_avaliacao a
+               LEFT JOIN pedido p ON p.id_pedido = a.id_pedido AND p.id_estabelecimento = a.id_estabelecimento
+               LEFT JOIN motorista m ON m.id_motorista = p.id_motorista
+               LEFT JOIN usuario u ON u.id_usuario = m.id_usuario
+              WHERE a.id_estabelecimento = ? AND a.criado_em >= ?
+                AND a.comentario IS NOT NULL AND TRIM(a.comentario) <> ''
+              ORDER BY a.criado_em DESC, a.id_avaliacao DESC`, [idEstab, desde]);
+
+        return res.json({
+            permitido: true,
+            resumo: {
+                total_avaliacoes: Number(r.total) || 0,
+                media_estrelas: Number(r.media) || 0,
+                qtd_alerta: Number(r.alerta) || 0
+            },
+            comentarios
+        });
+    } catch (err) {
+        console.error('[Dashboard Avaliações]', err);
+        return res.status(500).json({ error: 'Erro ao buscar avaliações.' });
+    }
+});
+
 // ================== AVALIAÇÃO DE PEDIDOS ==================
 const AVAL_SEGREDO = process.env.AVALIACAO_SECRET || process.env.MP_ACCESS_TOKEN;
 const AVAL_PRAZO_LINK_MS = 7 * 24 * 60 * 60 * 1000;     // prazo para avaliar pelo link
