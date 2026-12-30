@@ -3135,6 +3135,103 @@ async function waIdentificarClientePdv(idEstab, p) {
     return null;
 }
 
+// ===================================================================================
+// MESAS: estado leve para sincronia entre aparelhos + trava contra mesa duplicada
+// ===================================================================================
+app.get('/mesas/estado', token.ValidateJWT, async (req, res) => {
+    try {
+        const rows = await executeQuery(
+            `SELECT numero_mesa, id_pedido, vl_total, numero_pessoas, nome_cliente, status
+               FROM pedido
+              WHERE id_estabelecimento = ? AND numero_mesa > 0 AND status IN ('A', 'P')
+              ORDER BY numero_mesa, id_pedido`,
+            [req.id_estabelecimento]
+        );
+        const mesas = rows.map(r => ({
+            numero_mesa: Number(r.numero_mesa),
+            id_pedido: r.id_pedido,
+            vl_total: Number(r.vl_total) || 0,
+            numero_pessoas: r.numero_pessoas,
+            nome_cliente: r.nome_cliente,
+            status: r.status
+        }));
+
+        // versao = qtd-total(centavos)-maior id-hash. O hash pega troca de mesa, nome, pessoas e status.
+        const somaCentavos = mesas.reduce((acc, m) => acc + emCentavos(m.vl_total), 0);
+        const maiorId = mesas.reduce((acc, m) => Math.max(acc, m.id_pedido), 0);
+        const hash = crypto.createHash('sha1').update(JSON.stringify(mesas)).digest('hex').slice(0, 10);
+
+        res.set('Cache-Control', 'no-store');
+        return res.json({ versao: `${mesas.length}-${somaCentavos}-${maiorId}-${hash}`, mesas });
+    } catch (err) {
+        console.error('[Mesas] Erro ao buscar estado:', err);
+        return res.status(500).json({ error: 'Erro ao buscar o estado das mesas.' });
+    }
+});
+
+// Fila em memória por loja+mesa: duas aberturas simultâneas são atendidas uma de cada vez.
+// Vale para UMA instância do Node (com cluster/várias instâncias seria preciso travar no banco).
+const travasMesa = new Map();
+async function travarMesa(chave) {
+    const anterior = travasMesa.get(chave) || Promise.resolve();
+    let soltar;
+    const minha = new Promise(resolve => { soltar = resolve; });
+    travasMesa.set(chave, minha);
+    await anterior;
+    return () => {
+        if (travasMesa.get(chave) === minha) travasMesa.delete(chave);
+        soltar();
+    };
+}
+
+// Lança itens/pagamentos na conta já aberta da mesa. Retorna null se não houver conta ativa.
+async function anexarNaMesaAberta(idEstab, numeroMesa, p, idUsuario, dtBrasilia) {
+    const abertos = await executeQuery(
+        `SELECT id_pedido FROM pedido
+          WHERE id_estabelecimento = ? AND numero_mesa = ? AND status IN ('A', 'P')
+          ORDER BY id_pedido LIMIT 1`,
+        [idEstab, numeroMesa]
+    );
+    if (!abertos.length) return null;
+
+    const idPedido = abertos[0].id_pedido;
+    const itens = Array.isArray(p.itens) ? p.itens : [];
+    const pagamentos = (Array.isArray(p.pagamentos) ? p.pagamentos : [])
+        .filter(pg => Number(pg.valor_pago) > 0 && pg.forma_pagamento);
+
+    const anexou = await comPedidoTravado(idPedido, idEstab, async (conn, pedido) => {
+        // Fechada/cancelada entre a busca e a trava: quem chamou abre uma conta nova
+        if (!['A', 'P'].includes(String(pedido.status).toUpperCase())) return false;
+
+        if (itens.length || pagamentos.length) {
+            const bloqueio = motivoBloqueioEdicao(pedido);
+            if (bloqueio) throw erroHttp(409, bloqueio);
+        }
+        if (itens.length) {
+            await queryConn(conn,
+                'INSERT INTO pedido_item (id_pedido, id_produto, qtd, vl_unitario, vl_total, observacao) VALUES ?',
+                [itens.map(i => [idPedido, i.id_produto, i.qtd, i.vl_unitario, i.vl_total, i.observacao || null])]);
+            await recalcularTotaisPedidoConn(conn, pedido);
+        }
+        if (pagamentos.length) {
+            await queryConn(conn,
+                'INSERT INTO divisao_pagamento (id_pedido, id_usuario, valor_pago, forma_pagamento, observacao, dt_pagamento) VALUES ?',
+                [pagamentos.map(pg => [
+                    idPedido,
+                    pg.id_usuario || idUsuario || null,
+                    Number(Number(pg.valor_pago).toFixed(2)),
+                    String(pg.forma_pagamento).trim(),
+                    pg.observacao ? String(pg.observacao).trim() : null,
+                    dtBrasilia
+                ])]);
+        }
+        return true;
+    });
+    if (!anexou) return null;
+
+    return { id_pedido: idPedido, ...(await recalcularSaldoPedido(idPedido, idEstab)) };
+}
+
   app.post('/pedidos', token.ValidateJWT, async (req, res) => {
     const p = req.body;
     const idEstab = p.id_estabelecimento || req.id_estabelecimento;
@@ -3157,11 +3254,29 @@ async function waIdentificarClientePdv(idEstab, p) {
         }
     }
     const sessionIdPdv = veioDoWhatsApp ? `wa-${crypto.randomUUID()}` : null;
+    const numeroMesa = Number(p.numero_mesa) || 0;
+    let liberarMesa = null;
 
     try {
         const agora = new Date();
         agora.setHours(agora.getHours() - 3);
         const dtPedidoBrasilia = agora.toISOString().slice(0, 19).replace('T', ' ');
+
+        // Mesa já aberta (ex.: outro garçom acabou de abrir): lança na mesma conta
+        if (numeroMesa > 0) {
+            liberarMesa = await travarMesa(`${idEstab}:${numeroMesa}`);
+            const existente = await anexarNaMesaAberta(idEstab, numeroMesa, p, p.id_usuario || req.id_usuario, dtPedidoBrasilia);
+            if (existente) {
+                return res.status(201).json({
+                    id_pedido: existente.id_pedido,
+                    vl_total: existente.vl_total,
+                    vl_pago: existente.vl_pago,
+                    vl_falta: existente.vl_falta,
+                    mesa_existente: true,
+                    message: "Pedido salvo com sucesso"
+                });
+            }
+        }
 
         const result = await executeQuery(
             `INSERT INTO pedido 
@@ -3253,7 +3368,9 @@ async function waIdentificarClientePdv(idEstab, p) {
 
     } catch (e) {
         console.error(e);
-        return res.status(500).json({ error: e.message });
+        return res.status(e.httpStatus || 500).json({ error: e.message });
+    } finally {
+        if (liberarMesa) liberarMesa();
     }
 });
 
@@ -3804,6 +3921,16 @@ const atualizarStatusPedido = async (req, res) => {
 
     status = String(status).toUpperCase();
 
+    // Opcional (só no fechamento): total que o aparelho está vendo na tela. Sem o campo, nada muda.
+    let totalEsperado = null;
+    const esperado = req.body.vl_total_esperado;
+    if (status === 'F' && esperado !== undefined && esperado !== null && esperado !== '') {
+        totalEsperado = Number(esperado);
+        if (!Number.isFinite(totalEsperado)) {
+            return res.status(400).json({ error: "vl_total_esperado inválido." });
+        }
+    }
+
     try {
         // 0. Busca o pedido ATUAL + o token do Mercado Pago da loja dona dele
         const pedidoArr = await executeQuery(
@@ -3849,6 +3976,9 @@ const atualizarStatusPedido = async (req, res) => {
         // só um passa e o estoque/ledger/WhatsApp não rodam em dobro.
         const travaCancelado = status === 'C' ? ''
             : " AND status <> 'C'" + (status === 'F' ? " AND COALESCE(status, '') <> 'F'" : '');
+        // Conferência do total dentro do próprio UPDATE: item lançado no meio do caminho não passa
+        const travaTotal = totalEsperado === null ? '' : " AND ROUND(COALESCE(vl_total, 0) * 100) = ?";
+        const paramsTotal = totalEsperado === null ? [] : [emCentavos(totalEsperado)];
         let upd;
         if (mpStatusNovo) {
             upd = await executeQuery(
@@ -3857,18 +3987,25 @@ const atualizarStatusPedido = async (req, res) => {
             );
         } else {
             upd = await executeQuery(
-                "UPDATE pedido SET status = ? WHERE id_pedido = ? AND id_estabelecimento = ?" + travaCancelado,
-                [status, id_pedido, id_estabelecimento]
+                "UPDATE pedido SET status = ? WHERE id_pedido = ? AND id_estabelecimento = ?" + travaCancelado + travaTotal,
+                [status, id_pedido, id_estabelecimento, ...paramsTotal]
             );
         }
         if (upd.affectedRows === 0) {
             if (status === 'F') {
                 const atual = await executeQuery(
-                    "SELECT status FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?",
+                    "SELECT status, vl_total FROM pedido WHERE id_pedido = ? AND id_estabelecimento = ?",
                     [id_pedido, id_estabelecimento]
                 );
                 if (atual[0] && atual[0].status === 'F') {
                     return res.json({ sucesso: true, message: "Status já estava atualizado." });
+                }
+                if (totalEsperado !== null && atual[0] && atual[0].status !== 'C'
+                    && emCentavos(atual[0].vl_total) !== emCentavos(totalEsperado)) {
+                    return res.status(409).json({
+                        erro: "Mesa atualizada por outro aparelho",
+                        vl_total_atual: Number(atual[0].vl_total) || 0
+                    });
                 }
             }
             return res.status(409).json({ error: "Pedido cancelado. Não é possível alterar o status." });
