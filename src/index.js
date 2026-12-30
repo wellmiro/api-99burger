@@ -8060,6 +8060,77 @@ app.patch("/motoboy/chave-pix", token.ValidateJWT, async (req, res) => {
     }
 });
 
+// ---------- Localização informada pelo motoboy ou pelo link público ----------
+// Texto do pedido que já existia (ignora "Retirada", "Localização marcada no mapa" etc.)
+function locEnderecoAnterior(texto) {
+    const t = String(texto || '').trim();
+    return endInterpretarTexto(/^(retirada|mesa|balc[aã]o|localiza[cç][aã]o marcada|\(?endere[cç]o a confirmar)/i.test(t) ? '' : t);
+}
+
+// Junta o que foi informado agora, o endereço anterior do pedido e o mapa.
+// preferirMapa: sem rua informada, usa a rua do GPS (link público) em vez da anterior (motoboy).
+async function locMontarDados({ idEstab, enderecoAnterior, body, coords, preferirMapa }) {
+    const ant = locEnderecoAnterior(enderecoAnterior);
+    const inf = endInterpretarTexto(endLimpar(body.rua || body.endereco, 255));
+
+    let geo = {};
+    if (!inf.endereco && (preferirMapa || !ant.endereco)) {
+        geo = (await solResolverEnderecoPorCoords(idEstab, coords.lat, coords.lng)) || {};
+    }
+    // O fallback por zona só traz um nome: não passa por cima de uma rua já conhecida
+    const soZona = !geo.cidade && !geo.bairro && !geo.numero;
+    const ruaNova = inf.endereco || (soZona && ant.endereco ? '' : geo.endereco || '');
+
+    // Rua diferente: número, bairro e referência antigos não valem mais
+    const trocouRua = ruaNova && ant.endereco && normalizarTexto(ruaNova) !== normalizarTexto(ant.endereco);
+    const base = trocouRua ? {} : ant;
+
+    // SELECT *: usa cidade/uf da loja se essas colunas existirem
+    const loja = (await executeQuery('SELECT * FROM estabelecimento WHERE id_estabelecimento = ? LIMIT 1', [idEstab]))[0] || {};
+
+    return {
+        endereco: ruaNova || base.endereco || '',
+        numero: endLimpar(body.numero, 20) || inf.numero || base.numero || geo.numero || '',
+        bairro: inf.bairro || base.bairro || geo.bairro || '',
+        cidade: inf.cidade || geo.cidade || ant.cidade || loja.cidade || '',
+        uf: inf.uf || geo.uf || ant.uf || loja.uf || '',
+        referencia: endLimpar(body.referencia, 255) || inf.referencia || base.referencia || ''
+    };
+}
+
+// Grava o pino e o endereço confirmados pelo motoboy no pedido e na cliente_endereco
+async function motoboySalvarLocalizacao(idPedido, idEstab, body) {
+    const c = coordsValidas(body.latitude, body.longitude);
+    if (!c) return false;
+
+    const ped = (await executeQuery(
+        `SELECT p.fone_cliente, p.endereco_entrega, p.id_estabelecimento, e.latitude, e.longitude
+           FROM pedido p
+           INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
+          WHERE p.id_pedido = ? AND p.id_estabelecimento = ? LIMIT 1`,
+        [idPedido, idEstab]))[0];
+    if (!ped) return false;
+
+    // Mesma trava do link público: GPS longe demais da loja é erro de leitura
+    const loja = coordsValidas(ped.latitude, ped.longitude);
+    if (loja && haversineMetros(loja.lat, loja.lng, c.lat, c.lng) / 1000 > GEO_MAX_KM) return false;
+
+    const dados = await locMontarDados({ idEstab, enderecoAnterior: ped.endereco_entrega, body, coords: c });
+    const limpo = endDados(dados);
+    const texto = limpo.endereco_texto ? solEnderecoTexto(limpo).slice(0, 255) : ped.endereco_entrega;
+
+    await executeQuery(
+        'UPDATE pedido SET rota = ?, endereco_entrega = ? WHERE id_pedido = ? AND id_estabelecimento = ?',
+        [`https://www.google.com/maps?q=${c.lat},${c.lng}`, texto, idPedido, idEstab]);
+
+    // salvarEnderecoCliente ignora telefone inválido, deduplica em 100 m e não apaga dados
+    await salvarEnderecoCliente({
+        idEstabelecimento: idEstab, telefone: ped.fone_cliente,
+        latitude: c.lat, longitude: c.lng, dados, origem: 'MOTOBOY'
+    });
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // PATCH /motoboy/entregas/:id_pedido/finalizar
 // O motoboy dá baixa na própria entrega. Confere se o pedido é dele e reaproveita
@@ -8095,6 +8166,19 @@ app.patch("/motoboy/entregas/:id_pedido/finalizar", token.ValidateJWT, async (re
 
         req.params.id_pedido = idPedido;
         req.id_estabelecimento = mot.id_estabelecimento;
+        // Salvar o local é opcional: falha aqui nunca impede a baixa da entrega
+        const body = req.body || {};
+        if (body.salvar_localizacao === true && atual !== "F") {
+            let salvou = false;
+            try {
+                salvou = await motoboySalvarLocalizacao(idPedido, mot.id_estabelecimento, body);
+            } catch (e) {
+                console.error(`[Motoboy] Falha ao salvar localização do pedido ${idPedido}:`, e.message);
+            }
+            const responder = res.json.bind(res);
+            res.json = (dados) => responder({ ...dados, localizacao_salva: salvou });
+        }
+
         req.body = { status: "F" };
         return atualizarStatusPedido(req, res);
     } catch (e) {
@@ -9950,8 +10034,8 @@ function waMontarResumoPedido(p, itens, loja, { pixOnline }) {
         linhas.push(`Troco: levar troco para ${formatarBRL(p.dinheiro)} (troco de ${formatarBRL(p.troco)})`);
     }
     if (pixOnline) linhas.push('', '💠 O QR Code e o código *Pix Copia e Cola* vão nas próximas mensagens.');
-    if (entrega && !String(p.rota || '').trim()) {
-        linhas.push('', `📍 Pra o motoboy achar rapidinho, toque no link e envie sua localização exata:\n${WA_URL_LOCALIZACAO(p.id_pedido)}`);
+    if (entrega) {
+        linhas.push('', `📍 Se o endereço estiver correto, não precisa responder. Se precisar corrigir ou enviar sua localização, toque no link:\n${WA_URL_LOCALIZACAO(p.id_pedido)}`);
     }
     return linhas.join('\n');
 }
@@ -10226,7 +10310,7 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
 
         // Só pedidos em andamento e recentes (12h) aceitam localização por link público
         const rows = await executeQuery(
-            `SELECT p.id_pedido, p.id_estabelecimento, p.fone_cliente, p.rota, e.latitude, e.longitude
+            `SELECT p.id_pedido, p.id_estabelecimento, p.fone_cliente, p.endereco_entrega, p.rota, e.latitude, e.longitude
                FROM pedido p
                INNER JOIN estabelecimento e ON e.id_estabelecimento = p.id_estabelecimento
               WHERE p.id_pedido = ? AND p.status IN ('W','A','P','E') AND p.dt_pedido >= ?
@@ -10244,6 +10328,32 @@ app.post('/pedidos/publico/:id/localizacao', async (req, res) => {
 
         const link = `https://www.google.com/maps?q=${c.lat},${c.lng}`;
         await executeQuery('UPDATE pedido SET rota = ? WHERE id_pedido = ?', [link, idPedido]);
+
+        // Número, referência e endereço são opcionais (o front atual manda só o GPS)
+        const body = req.body || {};
+        const numero = endLimpar(body.numero, 20);
+        const referencia = endLimpar(body.referencia, 255);
+        const endereco = endLimpar(body.endereco, 255);
+        if (numero || referencia || endereco) {
+            try {
+                const dados = await locMontarDados({
+                    idEstab: ped.id_estabelecimento, enderecoAnterior: ped.endereco_entrega,
+                    body: { numero, referencia, endereco }, coords: c, preferirMapa: true
+                });
+                const limpo = endDados(dados);
+                if ((numero || endereco) && limpo.endereco_texto) {
+                    await executeQuery('UPDATE pedido SET endereco_entrega = ? WHERE id_pedido = ?',
+                        [solEnderecoTexto(limpo).slice(0, 255), idPedido]);
+                }
+                await salvarEnderecoCliente({
+                    idEstabelecimento: ped.id_estabelecimento, telefone: ped.fone_cliente,
+                    latitude: c.lat, longitude: c.lng, dados, origem: 'WHATSAPP'
+                });
+            } catch (e) {
+                // o pino já foi gravado: não devolve erro para o cliente
+                console.error('[Localização pública] Falha ao salvar endereço:', e.message);
+            }
+        }
 
         // Aviso no WhatsApp em segundo plano (não atrasa nem derruba a resposta)
         if (ped.fone_cliente) {
@@ -11021,7 +11131,7 @@ app.get('/publico/endereco-solicitacao/:token', async (req, res) => {
 
 async function solResolverEnderecoPorCoords(idEstab, lat, lng) {
     try {
-        const r = await axios.get("https://openstreetmap.org", {
+        const r = await axios.get(NOMINATIM_REVERSE_URL, {
             params: { format: "jsonv2", lat, lon: lng, addressdetails: 1, "accept-language": "pt-BR" },
             headers: { "User-Agent": "99Burger-WhatsAppLoc/1.0" },
             timeout: 3500
