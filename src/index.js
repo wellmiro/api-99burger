@@ -11328,6 +11328,23 @@ setTimeout(varrerPixPendentesAutomatico, 10 * 1000);
 
 const port = process.env.PORT || 3000;
 // ================== AVALIAÇÕES NO DASHBOARD (últimos 20 dias) ==================
+// Avaliações das últimas 24h para o aviso ao atendente no PDV
+app.get('/avaliacoes/pdv', token.ValidateJWT, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const linhas = await executeQuery(
+            `SELECT id_avaliacao, id_pedido, nome_cliente, telefone, estrelas, comentario
+               FROM pedido_avaliacao
+              WHERE id_estabelecimento = ? AND criado_em >= ?
+              ORDER BY id_avaliacao DESC LIMIT 20`,
+            [req.id_estabelecimento, waBrasiliaTexto(-24 * 60 * 60 * 1000)]);
+        return res.json(linhas);
+    } catch (e) {
+        console.error('[Avaliação] PDV:', e.message);
+        return res.status(500).json({ error: 'Erro ao listar avaliações.' });
+    }
+});
+
 app.get('/dashboard/avaliacoes', token.ValidateJWT, async (req, res) => {
     const idEstab = req.id_estabelecimento;
     try {
