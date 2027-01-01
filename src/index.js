@@ -1269,6 +1269,43 @@ app.get("/pedido/check/:id_pedido", token.ValidateJWT, function (req, res) {
     });
 });
 
+// Versão (hash) dos pedidos: o app consulta antes de baixar a lista completa.
+// Usa o mesmo filtro de data e de visibilidade do GET /pedidos: se mudar lá, mude aqui.
+// Precisa ficar ANTES de app.get("/pedidos/:id_pedido").
+app.get("/pedidos/versao", token.ValidateJWT, function (request, response) {
+    const id_est = request.id_estabelecimento;
+    const data = request.query.data || waBrasiliaTexto().slice(0, 10);
+
+    if (typeof data !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(data)) {
+        return response.status(400).json({ error: "Data inválida. Use YYYY-MM-DD." });
+    }
+
+    const ssql = `
+        SELECT
+            p.id_pedido,
+            p.status,
+            p.vl_total,
+            p.id_motorista,
+            CASE WHEN p.mp_status = 'pending' AND p.mp_payment_id IS NULL AND p.status <> 'W' THEN NULL ELSE p.mp_status END AS mp_status,
+            COALESCE(p.comprovante_enviado, 0) AS comprovante_enviado
+        FROM pedido p
+        WHERE p.id_estabelecimento = ?
+          AND (p.status <> 'W' OR p.mp_status = 'pending')
+          AND NOT (p.mp_payment_id IS NOT NULL AND COALESCE(p.mp_status, '') NOT IN ('approved','pending','manual','cancelled','refunded'))
+          AND DATE(p.dt_pedido) >= ?
+        ORDER BY p.id_pedido
+    `;
+
+    db.query(ssql, [id_est, data], function (err, result) {
+        if (err) {
+            console.error("Erro ao calcular versão dos pedidos:", err);
+            return response.status(500).json({ error: "Erro interno no servidor." });
+        }
+        const versao = require('crypto').createHash('sha1').update(JSON.stringify(result)).digest('hex');
+        return response.status(200).json({ versao });
+    });
+});
+
  app.get("/pedidos", token.ValidateJWT, function (request, response) {
     const id_est = request.id_estabelecimento;
     const { data } = request.query;
